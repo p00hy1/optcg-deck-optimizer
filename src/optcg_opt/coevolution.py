@@ -6,7 +6,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .analysis import AblationAnalyzer, human_vs_champion_diff, merge_card_attribution, paired_difference
+from .analysis import (
+    AblationAnalyzer,
+    human_vs_champion_diff,
+    merge_card_attribution,
+    paired_difference,
+)
 from .config import RunConfig, build_effective_meta
 from .env import NativeRustEnv
 from .evaluator import PairedEvaluator
@@ -27,7 +32,7 @@ def _load_json_if_exists(path: Path) -> dict[str, Any] | None:
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError):
         return None
 
 

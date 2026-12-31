@@ -11,7 +11,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 
@@ -269,7 +269,7 @@ class NativeRustEnv:
         if not actions:
             return []
         count = len(actions)
-        ids = np.fromiter((int(k) for k in actions.keys()), dtype=np.uint64, count=count)
+        ids = np.fromiter((int(k) for k in actions), dtype=np.uint64, count=count)
         acts = np.fromiter((int(v) for v in actions.values()), dtype=np.uint32, count=count)
         res = self._lib.optcg_env_step_fast(
             self._env,
@@ -333,10 +333,10 @@ class NativeRustEnv:
             self._lib.optcg_env_free(self._env)
             self._env = None
 
-    def __enter__(self) -> "NativeRustEnv":
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *_: Any) -> None:
+    def __exit__(self, *_: object) -> None:
         self.close()
 
     def __del__(self) -> None:

@@ -174,7 +174,7 @@ def format_replay_jsonl(
     header = {
         "kind": "header",
         "version": 2,
-        "exportedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "exportedAt": dt.datetime.now(dt.UTC).isoformat(),
         "config": config,
         "rules": raw_trace.get("rules", {}),
         "events": [],
@@ -538,6 +538,7 @@ class PairedEvaluator:
                 meta: LoadedPackMeta,
                 items: list[tuple[int, dict[str, Any]]],
                 is_cand: bool,
+                out_actions: dict[int, int],
             ) -> None:
                 if not items:
                     return
@@ -556,7 +557,7 @@ class PairedEvaluator:
                         a_idx = int(rng.choice(len(p), p=p))
                     else:
                         a_idx = int(np.argmax(probs))
-                    chosen_actions[sid] = a_idx
+                    out_actions[sid] = a_idx
                     if is_cand and track_cards and sid in card_track:
                         opts_arr = obs["compact"]["options"]
                         if 0 <= a_idx < len(opts_arr):
@@ -565,10 +566,10 @@ class PairedEvaluator:
                             if opt_type in (1, 5, 6) and 0 <= opt_card_row < len(self.row_to_card_id):
                                 card_track[sid]["played"].add(self.row_to_card_id[opt_card_row])
 
-            _pick_actions(cand_m, cand_meta, cand_group, is_cand=True)
+            _pick_actions(cand_m, cand_meta, cand_group, is_cand=True, out_actions=chosen_actions)
             for opp_key, items in opp_groups.items():
                 om, ometa = self.get_specialist(opp_key)
-                _pick_actions(om, ometa, items, is_cand=False)
+                _pick_actions(om, ometa, items, is_cand=False, out_actions=chosen_actions)
 
             active_obs.clear()
             step_results = self.env.step_fast(chosen_actions)

@@ -70,7 +70,7 @@ def is_cache_valid(cache_dir: Path, expected_meta: dict[str, str]) -> bool:
         return False
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError):
         return False
     if meta.get("pinnedSha") != expected_meta["pinnedSha"]:
         return False
@@ -99,6 +99,7 @@ def apply_patch_idempotent(src_dir: Path, patch_path: Path) -> None:
         cwd=src_dir,
         capture_output=True,
         text=True,
+        check=False,
     )
     if check_rev.returncode == 0:
         print("[setup] Dynamic-deck patch already applied.", flush=True)
@@ -108,6 +109,7 @@ def apply_patch_idempotent(src_dir: Path, patch_path: Path) -> None:
         cwd=src_dir,
         capture_output=True,
         text=True,
+        check=False,
     )
     if check_fwd.returncode != 0:
         raise RuntimeError(

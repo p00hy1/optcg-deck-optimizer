@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -282,10 +283,12 @@ def generate_all_reports(
         "",
         f"- **Preset**: `{preset_name}`",
         f"- **Champion ID**: `{champion.short_id()}`",
-        f"- **Held-out Meta Win Rate**: **{champ_val['weighted_wr']*100:.2f}%** "
-        f"(±{champ_val['weighted_se']*100:.2f}% SE, 95% CI: "
-        f"[{champ_val['ci95_low']*100:.2f}%, {champ_val['ci95_high']*100:.2f}%], "
-        f"n={champ_val['total_games']} games, {champ_val['total_truncated']} truncated)",
+        (
+            f"- **Held-out Meta Win Rate**: **{champ_val['weighted_wr']*100:.2f}%** "
+            f"(±{champ_val['weighted_se']*100:.2f}% SE, 95% CI: "
+            f"[{champ_val['ci95_low']*100:.2f}%, {champ_val['ci95_high']*100:.2f}%], "
+            f"n={champ_val['total_games']} games, {champ_val['total_truncated']} truncated)"
+        ),
     ]
     if vs_h is not None and human_wr is not None:
         md_lines.append(

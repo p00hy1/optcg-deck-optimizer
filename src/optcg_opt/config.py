@@ -35,7 +35,7 @@ class ConstraintsConfig:
     min_2k_counters: int | None = None
     max_non_counters: int | None = None
 
-    def normalized(self) -> "ConstraintsConfig":
+    def normalized(self) -> ConstraintsConfig:
         locked = {k.strip().upper(): int(v) for k, v in self.locked_cards.items() if int(v) > 0}
         banned = sorted({c.strip().upper() for c in self.banned_cards if c.strip()})
         return ConstraintsConfig(

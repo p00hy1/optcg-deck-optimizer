@@ -104,12 +104,12 @@ class Deck:
         return "\n".join(lines) + "\n"
 
     @classmethod
-    def from_sim_text(cls, text: str) -> "Deck":
+    def from_sim_text(cls, text: str) -> Deck:
         leader: str | None = None
         cards: dict[str, int] = {}
         for raw_line in text.splitlines():
             line = raw_line.strip()
-            if not line or line.startswith("#") or line.startswith("//"):
+            if not line or line.startswith(("#", "//")):
                 continue
             m = _SIM_LINE_RE.match(line)
             if not m:
@@ -126,7 +126,7 @@ class Deck:
             raise ValueError("Decklist text did not contain a leader line.")
         return cls(leader=leader, cards=cards)
 
-    def copy(self) -> "Deck":
+    def copy(self) -> Deck:
         return Deck(leader=self.leader, cards=dict(self.cards))
 
 
@@ -148,7 +148,7 @@ class CardCatalog:
         self.meta_shelf_decks = meta_shelf_decks
 
     @classmethod
-    def from_json(cls, path: Path) -> "CardCatalog":
+    def from_json(cls, path: Path) -> CardCatalog:
         raw = json.loads(path.read_text(encoding="utf-8"))
         cards: dict[str, CardInfo] = {}
         for cn, c in raw["cards"].items():
@@ -335,10 +335,9 @@ class DeckValidator:
                 errors.append(f"{card_id} is not a known card.")
                 continue
             reason = self._is_card_legal_for_leader(card, leader)
-            if reason is not None:
-                # Ignore user banned_cards when validating external opponent/human decks
-                if check_user_constraints or "user banned_cards" not in reason:
-                    errors.append(reason)
+            # Ignore user banned_cards when validating external opponent/human decks
+            if reason is not None and (check_user_constraints or "user banned_cards" not in reason):
+                errors.append(reason)
             if not isinstance(qty, int) or qty < 1:
                 errors.append(f"{card_id} must have a positive integer quantity.")
             elif qty > card.copy_limit:

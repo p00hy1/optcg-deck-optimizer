@@ -1,6 +1,7 @@
 """Generate notebooks/OPTCG_Deck_Optimizer_Colab.ipynb cleanly with nbformat."""
 
 from pathlib import Path
+
 import nbformat as nbf
 
 REPO_URL = "https://github.com/p00hy1/optcg-deck-optimizer.git"

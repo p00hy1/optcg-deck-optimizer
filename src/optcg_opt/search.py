@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import random
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .analysis import paired_difference
 from .evaluator import EvalResult, PairedEvaluator
@@ -75,7 +77,6 @@ def _inject_card_for_screening(
         return None
 
     counts = {k: v for k, v in anchor.cards.items() if k not in partners}
-    need = target_qty - counts.get(card.card_number, 0)
     counts[card.card_number] = target_qty
 
     # Drop `need` unlocked cards deterministically from the lowest-count non-locked slots
@@ -368,7 +369,7 @@ def run_ga_search(
         population = [_deck_from_dict(d) for d in resume_state["population"]]
         history: list[dict[str, Any]] = list(resume_state["history"])
         if "rng_state" in resume_state:
-            rng.setstate(eval(resume_state["rng_state"], {"__builtins__": {}}, {}))  # noqa: S307
+            rng.setstate(ast.literal_eval(resume_state["rng_state"]))
         # Restore best decks cleanly
         best_deck = _deck_from_dict(resume_state["best_deck"])
         best_wr = float(resume_state["best_wr"])
