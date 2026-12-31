@@ -383,6 +383,46 @@
     });
   }
 
+  function cardSetPrefix(cid) {
+    const idx = String(cid || "").indexOf("-");
+    return idx > 0 ? cid.slice(0, idx).toUpperCase() : String(cid || "").toUpperCase();
+  }
+
+  function setSortKey(setCode) {
+    const s = String(setCode || "").toUpperCase();
+    const m = s.match(/^(OP|EB|PRB|ST)(\d+)$/);
+    if (m) {
+      const grp = { OP: 0, EB: 1, PRB: 2, ST: 3 }[m[1]];
+      return [grp, -Number(m[2]), s];
+    }
+    if (s === "P") return [4, 0, s];
+    return [5, 0, s];
+  }
+
+  function compareSetKeys(a, b) {
+    if (a[0] !== b[0]) return a[0] - b[0];
+    if (a[1] !== b[1]) return a[1] - b[1];
+    return a[2].localeCompare(b[2]);
+  }
+
+  function populatePoolSetFilter() {
+    const sel = $("pool-set");
+    if (!sel) return;
+    const prev = sel.value || "all";
+    const counts = new Map();
+    state.pool.forEach((c) => {
+      const sc = cardSetPrefix(c.cardNumber);
+      counts.set(sc, (counts.get(sc) || 0) + 1);
+    });
+    const sortedSets = Array.from(counts.keys()).sort((a, b) => compareSetKeys(setSortKey(a), setSortKey(b)));
+    clear(sel);
+    sel.appendChild(el("option", { value: "all" }, `全部彈數 (${state.pool.length})`));
+    sortedSets.forEach((sc) => {
+      sel.appendChild(el("option", { value: sc }, `${sc} (${counts.get(sc)})`));
+    });
+    sel.value = prev !== "all" && counts.has(prev) ? prev : "all";
+  }
+
   // Deck Lab
   async function loadPoolIfNeeded(force = false) {
     const fmt = $("select-format").value;
@@ -398,7 +438,7 @@
       const data = await apiJson(`/api/pool?${qs.toString()}`);
       state.pool = data.cards || [];
       state.poolLeader = cacheKey;
-      $("pool-count").textContent = `${data.count} 張`;
+      populatePoolSetFilter();
       if (Object.keys(state.deckCards).length === 0 && Object.keys(data.defaultDeck || {}).length > 0) {
         state.deckCards = { ...data.defaultDeck };
       }
@@ -419,17 +459,48 @@
     const tbody = $("pool-tbody");
     clear(tbody);
     const q = $("pool-search").value.trim().toLowerCase();
+    const setFilter = $("pool-set") ? $("pool-set").value : "all";
     const cat = $("pool-category").value;
     const ctr = $("pool-counter").value;
+    const sortMode = $("pool-sort") ? $("pool-sort").value : "newest";
     const rows = state.pool.filter((c) => {
+      if (setFilter !== "all" && cardSetPrefix(c.cardNumber) !== setFilter) return false;
       if (cat !== "all" && c.category !== cat) return false;
       if (ctr === "2000" && (c.counter || 0) < 2000) return false;
       if (ctr === "1000" && (c.counter || 0) !== 1000) return false;
       if (ctr === "0" && (c.counter || 0) > 0) return false;
       if (!q) return true;
       return c.cardNumber.toLowerCase().includes(q) || c.name.toLowerCase().includes(q) || c.types.join(" ").toLowerCase().includes(q);
-    }).slice(0, 220);
+    });
 
+    rows.sort((a, b) => {
+      if (sortMode === "in_deck") {
+        const qa = state.deckCards[a.cardNumber] || 0;
+        const qb = state.deckCards[b.cardNumber] || 0;
+        if ((qa > 0) !== (qb > 0)) return qb > 0 ? 1 : -1;
+        if (qa !== qb) return qb - qa;
+        return compareSetKeys(setSortKey(cardSetPrefix(a.cardNumber)), setSortKey(cardSetPrefix(b.cardNumber))) || a.cardNumber.localeCompare(b.cardNumber);
+      }
+      if (sortMode === "cost_asc") {
+        const ca = a.cost === null || a.cost === undefined ? 99 : Number(a.cost);
+        const cb = b.cost === null || b.cost === undefined ? 99 : Number(b.cost);
+        if (ca !== cb) return ca - cb;
+        return a.cardNumber.localeCompare(b.cardNumber);
+      }
+      if (sortMode === "id_asc") {
+        return a.cardNumber.localeCompare(b.cardNumber);
+      }
+      return compareSetKeys(setSortKey(cardSetPrefix(a.cardNumber)), setSortKey(cardSetPrefix(b.cardNumber))) || a.cardNumber.localeCompare(b.cardNumber);
+    });
+
+    const countEl = $("pool-count");
+    if (countEl) {
+      countEl.textContent = rows.length === state.pool.length
+        ? `共 ${state.pool.length} 張`
+        : `顯示 ${rows.length} / ${state.pool.length} 張`;
+    }
+
+    const frag = document.createDocumentFragment();
     rows.forEach((c) => {
       const qty = state.deckCards[c.cardNumber] || 0;
       const isLocked = Boolean(state.lockedCards[c.cardNumber]);
@@ -484,8 +555,9 @@
       wrap.append(bMinus, qSpan, bPlus, bLock, bBan);
       actTd.appendChild(wrap);
       tr.appendChild(actTd);
-      tbody.appendChild(tr);
+      frag.appendChild(tr);
     });
+    tbody.appendChild(frag);
   }
 
   function renderCurrentDeck() {
@@ -1302,9 +1374,14 @@
     $("btn-start-run").addEventListener("click", startRun);
 
     // Deck Lab events
-    ["pool-search", "pool-category", "pool-counter"].forEach((id) => {
-      $(id).addEventListener("input", renderPoolTable);
-      $(id).addEventListener("change", renderPoolTable);
+    let poolSearchTimer = null;
+    $("pool-search").addEventListener("input", () => {
+      clearTimeout(poolSearchTimer);
+      poolSearchTimer = setTimeout(renderPoolTable, 100);
+    });
+    ["pool-set", "pool-category", "pool-counter", "pool-sort"].forEach((id) => {
+      const node = $(id);
+      if (node) node.addEventListener("change", renderPoolTable);
     });
     $("btn-load-human-deck").addEventListener("click", () => {
       const l = leaderObj(state.selectedLeader);

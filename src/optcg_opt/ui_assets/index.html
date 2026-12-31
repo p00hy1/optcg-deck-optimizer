@@ -209,6 +209,9 @@
             <h2>合法卡池 <span class="muted mono" id="pool-count">0</span></h2>
             <div class="filter-bar">
               <input type="search" id="pool-search" placeholder="搜尋卡號 / 名稱 / 特徵..." />
+              <select id="pool-set" aria-label="篩選彈數">
+                <option value="all">全部彈數</option>
+              </select>
               <select id="pool-category">
                 <option value="all">全部類別</option>
                 <option value="character">Character</option>
@@ -220,6 +223,12 @@
                 <option value="2000">2000 反擊</option>
                 <option value="1000">1000 反擊</option>
                 <option value="0">無反擊</option>
+              </select>
+              <select id="pool-sort" aria-label="排序方式">
+                <option value="newest" selected>最新彈優先 (OP18→)</option>
+                <option value="in_deck">已在牌表優先</option>
+                <option value="id_asc">卡號 A→Z</option>
+                <option value="cost_asc">費用低→高</option>
               </select>
             </div>
           </div>

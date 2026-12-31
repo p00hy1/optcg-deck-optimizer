@@ -136,9 +136,21 @@ def test_bootstrap_pool_and_deck_validation(ui_url):
     assert code_p == 200
     pool = json.loads(raw_p)
     ids = {c["cardNumber"]: c for c in pool["cards"]}
+    assert pool["count"] >= 700
+    assert "OP18-064" in ids
     assert "OP18-093" in ids and ids["OP18-093"]["copyLimit"] == 50
+    assert "OP18-119" in ids
+    assert any(cid.startswith("EB05-") for cid in ids)
+    assert any(cid.startswith("ST38-") for cid in ids)
     assert not any(cid.startswith("FIX-") for cid in ids)
     assert all("Purple" in c["colors"] or "Black" in c["colors"] for c in pool["cards"] if c["colors"])
+
+    html_body = (REPO_ROOT / "src" / "optcg_opt" / "ui_assets" / "index.html").read_text(encoding="utf-8")
+    assert 'id="pool-set"' in html_body
+    assert 'id="pool-sort"' in html_body
+    js_body = UI_APP_JS.read_text(encoding="utf-8")
+    assert ".slice(0, 220)" not in js_body
+    assert "createDocumentFragment" in js_body
 
     # Extra format with max_set_number=17 excludes OP18-*
     code_e, raw_e, _ = _http_get(f"{base}/api/pool?leader=OP18-060&format=extra&max_set_number=17")
