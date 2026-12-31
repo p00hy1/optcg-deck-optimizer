@@ -1,0 +1,90 @@
+presets:
+  quick:
+    description: "Fast smoke / validation run (~15-30 min on Colab L4/A100)"
+    screen_seeds: 2
+    screen_top_k: 40
+    population_size: 16
+    elites: 4
+    generations_stage1: 3
+    generations_stage3: 2
+    halving_seeds: [4, 8, 16]
+    coevolution_cycles: 1
+    ppo:
+      rank: 16
+      alpha: 32.0
+      iterations: 4
+      decisions_per_iter: 8192
+      minibatch: 1024
+      microbatch: 256
+      lr: 3.0e-4
+      lr_final: 5.0e-5
+      ppo_epochs: 2
+      eval_seeds: 16
+      league_prob: 0.35
+      top_decks_k: 3
+    polish_max_steps: 6
+    polish_seeds: 24
+    heldout_seeds: 64
+    ablation_seeds: 32
+    ablation_top_n: 12
+    trace_count: 6
+
+  standard:
+    description: "Balanced 1-cycle co-evolution (~2-4 hours on Colab L4/A100)"
+    screen_seeds: 4
+    screen_top_k: 64
+    population_size: 32
+    elites: 6
+    generations_stage1: 8
+    generations_stage3: 6
+    halving_seeds: [6, 16, 40]
+    coevolution_cycles: 1
+    ppo:
+      rank: 16
+      alpha: 32.0
+      iterations: 16
+      decisions_per_iter: 32768
+      minibatch: 2048
+      microbatch: 512
+      lr: 3.0e-4
+      lr_final: 2.0e-5
+      ppo_epochs: 3
+      eval_seeds: 48
+      league_prob: 0.5
+      top_decks_k: 5
+    polish_max_steps: 20
+    polish_seeds: 64
+    heldout_seeds: 200
+    ablation_seeds: 80
+    ablation_top_n: 20
+    trace_count: 10
+
+  deep:
+    description: "Thorough multi-cycle co-evolution (~6-12 hours on Colab L4/A100)"
+    screen_seeds: 6
+    screen_top_k: 96
+    population_size: 48
+    elites: 8
+    generations_stage1: 12
+    generations_stage3: 8
+    halving_seeds: [8, 24, 64]
+    coevolution_cycles: 2
+    ppo:
+      rank: 16
+      alpha: 32.0
+      iterations: 28
+      decisions_per_iter: 49152
+      minibatch: 2048
+      microbatch: 512
+      lr: 3.0e-4
+      lr_final: 1.0e-5
+      ppo_epochs: 3
+      eval_seeds: 80
+      league_prob: 0.6
+      top_decks_k: 6
+    polish_max_steps: 32
+    polish_seeds: 96
+    heldout_seeds: 400
+    ablation_seeds: 120
+    ablation_top_n: 25
+    trace_count: 16

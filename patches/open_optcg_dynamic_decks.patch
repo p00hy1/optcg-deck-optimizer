@@ -1,0 +1,42 @@
+--- a/rust/native-env/src/lib.rs
++++ b/rust/native-env/src/lib.rs
+@@ -175,6 +175,10 @@ struct ResetSpec {
+     frozen: Option<FrozenSeatsSpec>,
+     #[serde(default)]
+     snapshot: Option<serde_json::Value>,
++    #[serde(default)]
++    p1_deck: Option<open_optcg_compact::assets::DeckAsset>,
++    #[serde(default)]
++    p2_deck: Option<open_optcg_compact::assets::DeckAsset>,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -334,14 +338,20 @@ fn make_slot(
+         imported.state.fast_events = true;
+         (imported.state, imported.starting, imported.own_decks)
+     } else {
+-        let p1_asset = assets
+-            .decks
+-            .get(&p1_id)
+-            .ok_or_else(|| format!("unknown p1 deck: {p1_id}"))?;
+-        let p2_asset = assets
+-            .decks
+-            .get(&p2_id)
+-            .ok_or_else(|| format!("unknown p2 deck: {p2_id}"))?;
++        let p1_asset = match spec.p1_deck {
++            Some(ref d) => d,
++            None => assets
++                .decks
++                .get(&p1_id)
++                .ok_or_else(|| format!("unknown p1 deck: {p1_id}"))?,
++        };
++        let p2_asset = match spec.p2_deck {
++            Some(ref d) => d,
++            None => assets
++                .decks
++                .get(&p2_id)
++                .ok_or_else(|| format!("unknown p2 deck: {p2_id}"))?,
++        };
+         let p1_res = p1_asset.as_resolved();
+         let p2_res = p2_asset.as_resolved();
+         let starting_player = match spec.starting_player.as_deref() {
