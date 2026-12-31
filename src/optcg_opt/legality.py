@@ -1,0 +1,572 @@
+"""Official OPCG Standard legality validator, card catalog, and deck representation.
+
+Mirrors `open-optcg/packages/decks/src/legality.ts` exactly, including per-card
+`copyLimit` (e.g. `OP18-093` Sleeptids allows up to 50 copies), `BANNED_CARDS`,
+`BANNED_PAIRS`, Block rotation, Leader deckbuilding restrictions, and optional
+user guardrails (`ConstraintsConfig`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .config import ConstraintsConfig
+
+DECK_SIZE = 50
+_SIM_LINE_RE = re.compile(r"^\s*(\d+)\s*x?\s*([A-Z0-9]+-[A-Z0-9]+)\s*$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class CardInfo:
+    card_number: str
+    name: str
+    category: str
+    cost: int | None
+    power: int | None
+    counter: int | None
+    colors: tuple[str, ...]
+    types: tuple[str, ...]
+    attribute: str | None
+    keywords: tuple[str, ...]
+    don_requirement: int
+    has_trigger: bool
+    copy_limit: int
+    standard_legal: bool
+    standard_reason: str
+    banned: bool
+    event_restricted: bool
+    deck_type_restriction: str
+    deck_event_cost_limit: int | None
+    deck_cost_limit: int | None
+
+    @property
+    def is_2k_counter(self) -> bool:
+        return (self.counter or 0) >= 2000
+
+    @property
+    def is_non_counter(self) -> bool:
+        return (self.counter or 0) == 0
+
+
+@dataclass
+class Deck:
+    """50-card main deck paired with its Leader card number."""
+
+    leader: str
+    cards: dict[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.leader = self.leader.strip().upper()
+        self.cards = {
+            k.strip().upper(): int(v)
+            for k, v in sorted(self.cards.items())
+            if int(v) > 0
+        }
+
+    def total_cards(self) -> int:
+        return sum(self.cards.values())
+
+    def fingerprint(self) -> str:
+        body = ",".join(f"{k}:{v}" for k, v in sorted(self.cards.items()) if v > 0)
+        return f"{self.leader}|{body}"
+
+    def short_id(self) -> str:
+        digest = hashlib.sha1(self.fingerprint().encode("utf-8")).hexdigest()[:10]
+        return f"{self.leader}-{digest}"
+
+    def expanded_cards(self) -> list[str]:
+        out: list[str] = []
+        for card_id, qty in sorted(self.cards.items()):
+            out.extend([card_id] * qty)
+        return out
+
+    def to_deck_asset(self, seed_key: str | None = None) -> dict[str, Any]:
+        """Serialize to Rust `open_optcg_compact::assets::DeckAsset` JSON shape."""
+        return {
+            "leader": self.leader,
+            "cards": self.expanded_cards(),
+            "seedKey": seed_key if seed_key is not None else self.leader,
+            "counts": dict(self.cards),
+        }
+
+    def to_sim_text(self) -> str:
+        """Export in standard OPTCGSim / Open OPTCG import text format."""
+        lines = [f"1x{self.leader}"]
+        for card_id, qty in sorted(self.cards.items()):
+            if qty > 0:
+                lines.append(f"{qty}x{card_id}")
+        return "\n".join(lines) + "\n"
+
+    @classmethod
+    def from_sim_text(cls, text: str) -> "Deck":
+        leader: str | None = None
+        cards: dict[str, int] = {}
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith("//"):
+                continue
+            m = _SIM_LINE_RE.match(line)
+            if not m:
+                raise ValueError(f"Unrecognized decklist line: {raw_line!r}")
+            qty = int(m.group(1))
+            card_id = m.group(2).upper()
+            if leader is None and qty == 1:
+                leader = card_id
+            elif leader is None:
+                raise ValueError(f"Expected leader line (1x<LEADER>) first, got: {raw_line!r}")
+            else:
+                cards[card_id] = cards.get(card_id, 0) + qty
+        if leader is None:
+            raise ValueError("Decklist text did not contain a leader line.")
+        return cls(leader=leader, cards=cards)
+
+    def copy(self) -> "Deck":
+        return Deck(leader=self.leader, cards=dict(self.cards))
+
+
+class CardCatalog:
+    """Loaded snapshot of open-optcg's card database, legality rules, and community lists."""
+
+    def __init__(
+        self,
+        cards: dict[str, CardInfo],
+        banned_cards: frozenset[str],
+        banned_pairs: tuple[tuple[str, str], ...],
+        community_decks_by_leader: dict[str, list[dict[str, Any]]],
+        meta_shelf_decks: list[dict[str, Any]],
+    ) -> None:
+        self.cards = cards
+        self.banned_cards = banned_cards
+        self.banned_pairs = banned_pairs
+        self.community_decks_by_leader = community_decks_by_leader
+        self.meta_shelf_decks = meta_shelf_decks
+
+    @classmethod
+    def from_json(cls, path: Path) -> "CardCatalog":
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        cards: dict[str, CardInfo] = {}
+        for cn, c in raw["cards"].items():
+            cards[cn] = CardInfo(
+                card_number=cn,
+                name=str(c["name"]),
+                category=str(c["category"]),
+                cost=c.get("cost"),
+                power=c.get("power"),
+                counter=c.get("counter"),
+                colors=tuple(c.get("colors") or ()),
+                types=tuple(c.get("types") or ()),
+                attribute=c.get("attribute"),
+                keywords=tuple(c.get("keywords") or ()),
+                don_requirement=int(c.get("donRequirement") or 0),
+                has_trigger=bool(c.get("hasTrigger", False)),
+                copy_limit=int(c.get("copyLimit", 4)),
+                standard_legal=bool(c.get("standardLegal", False)),
+                standard_reason=str(c.get("standardReason") or ""),
+                banned=bool(c.get("banned", False)),
+                event_restricted=bool(c.get("eventRestricted", False)),
+                deck_type_restriction=str(c.get("deckTypeRestriction") or ""),
+                deck_event_cost_limit=c.get("deckEventCostLimit"),
+                deck_cost_limit=c.get("deckCostLimit"),
+            )
+        banned_cards = frozenset(raw.get("bannedCards") or ())
+        banned_pairs = tuple((a, b) for a, b in (raw.get("bannedPairs") or ()))
+        return cls(
+            cards=cards,
+            banned_cards=banned_cards,
+            banned_pairs=banned_pairs,
+            community_decks_by_leader=raw.get("communityDecksByLeader") or {},
+            meta_shelf_decks=raw.get("metaShelfDecks") or [],
+        )
+
+    def get_card(self, card_id: str) -> CardInfo | None:
+        return self.cards.get(card_id.strip().upper())
+
+    def community_decks(self, leader_id: str) -> list[Deck]:
+        entries = self.community_decks_by_leader.get(leader_id.strip().upper()) or []
+        return [Deck(leader=leader_id, cards=e["cards"]) for e in entries]
+
+    def default_community_deck(self, leader_id: str) -> Deck | None:
+        entries = self.community_decks_by_leader.get(leader_id.strip().upper()) or []
+        if not entries:
+            return None
+        for e in entries:
+            if e.get("isDefault"):
+                return Deck(leader=leader_id, cards=e["cards"])
+        return Deck(leader=leader_id, cards=entries[0]["cards"])
+
+    def deck_profile(self, deck: Deck) -> dict[str, Any]:
+        """Compute cost curve, category counts, counter breakdown, and trigger count."""
+        curve: dict[str, int] = {}
+        categories: dict[str, int] = {}
+        c2k = 0
+        c1k = 0
+        c0 = 0
+        triggers = 0
+        for cn, qty in deck.cards.items():
+            info = self.cards.get(cn)
+            if not info:
+                continue
+            cost_key = str(info.cost) if info.cost is not None else "none"
+            curve[cost_key] = curve.get(cost_key, 0) + qty
+            categories[info.category] = categories.get(info.category, 0) + qty
+            ctr = info.counter or 0
+            if ctr >= 2000:
+                c2k += qty
+            elif ctr >= 1000:
+                c1k += qty
+            else:
+                c0 += qty
+            if info.has_trigger:
+                triggers += qty
+        return {
+            "total": deck.total_cards(),
+            "unique_cards": len(deck.cards),
+            "curve": dict(sorted(curve.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 99)),
+            "categories": dict(sorted(categories.items())),
+            "counter_2k": c2k,
+            "counter_1k": c1k,
+            "non_counter": c0,
+            "triggers": triggers,
+        }
+
+
+class DeckValidator:
+    """Validates decks against official Standard rules plus optional user guardrails."""
+
+    def __init__(
+        self,
+        catalog: CardCatalog,
+        constraints: ConstraintsConfig | None = None,
+        format_name: str = "standard",
+    ) -> None:
+        self.catalog = catalog
+        self.constraints = (constraints or ConstraintsConfig()).normalized()
+        self.format_name = format_name
+        self._user_banned = frozenset(self.constraints.banned_cards)
+
+    def _is_card_legal_for_leader(self, card: CardInfo, leader: CardInfo) -> str | None:
+        if card.card_number in self.catalog.banned_cards or card.banned:
+            return f"{card.card_number} is currently banned from official decks."
+        if card.card_number in self._user_banned:
+            return f"{card.card_number} is excluded by user banned_cards."
+        if card.category == "leader":
+            return f"{card.card_number} is a Leader card and cannot be in the main deck."
+        if card.event_restricted:
+            return f"{card.card_number} is event-restricted."
+        if self.format_name == "standard" and not card.standard_legal:
+            return f"{card.card_number} is not legal in Standard: {card.standard_reason}."
+        if leader.colors and card.colors and not any(c in leader.colors for c in card.colors):
+            return (
+                f"{card.card_number} ({'/'.join(card.colors)}) does not match "
+                f"Leader {leader.card_number} ({'/'.join(leader.colors)})."
+            )
+        if leader.deck_type_restriction and leader.deck_type_restriction not in card.types:
+            return (
+                f"{card.card_number} is not a {{{leader.deck_type_restriction}}} type card "
+                f"required by {leader.card_number}."
+            )
+        if (
+            leader.deck_event_cost_limit is not None
+            and card.category == "event"
+            and (card.cost or 0) >= leader.deck_event_cost_limit
+        ):
+            return (
+                f"{card.card_number} is an Event with cost {card.cost}, barred by "
+                f"{leader.card_number} (>= {leader.deck_event_cost_limit})."
+            )
+        if (
+            leader.deck_cost_limit is not None
+            and (card.cost or 0) >= leader.deck_cost_limit
+        ):
+            return (
+                f"{card.card_number} has cost {card.cost}, barred by "
+                f"{leader.card_number} (>= {leader.deck_cost_limit})."
+            )
+        return None
+
+    def legal_pool(self, leader_id: str) -> list[CardInfo]:
+        """Return every legal main-deck card for `leader_id` in the configured format."""
+        leader = self.catalog.get_card(leader_id)
+        if leader is None or leader.category != "leader":
+            raise ValueError(f"Unknown or non-leader card: {leader_id}")
+        out: list[CardInfo] = []
+        for card in self.catalog.cards.values():
+            if self._is_card_legal_for_leader(card, leader) is None:
+                out.append(card)
+        out.sort(key=lambda c: c.card_number)
+        return out
+
+    def banned_partner_map(self) -> dict[str, set[str]]:
+        partners: dict[str, set[str]] = {}
+        for a, b in self.catalog.banned_pairs:
+            partners.setdefault(a, set()).add(b)
+            partners.setdefault(b, set()).add(a)
+        return partners
+
+    def validate(self, deck: Deck, check_user_constraints: bool = True) -> list[str]:
+        """Return list of human-readable error strings (empty list means valid)."""
+        errors: list[str] = []
+        leader = self.catalog.get_card(deck.leader)
+        if leader is None or leader.category != "leader":
+            errors.append(f"Choose one supported Leader card (got {deck.leader}).")
+            return errors
+        if leader.card_number in self.catalog.banned_cards or leader.banned:
+            errors.append(f"{leader.card_number} is currently banned from official decks.")
+        elif leader.event_restricted:
+            errors.append(f"{leader.card_number} is event-restricted.")
+        elif self.format_name == "standard" and not leader.standard_legal:
+            errors.append(
+                f"{leader.card_number} is not legal in Standard: {leader.standard_reason}."
+            )
+
+        card_count = 0
+        count_2k = 0
+        count_non_counter = 0
+        for card_id, qty in deck.cards.items():
+            card_count += qty
+            card = self.catalog.get_card(card_id)
+            if card is None:
+                errors.append(f"{card_id} is not a known card.")
+                continue
+            reason = self._is_card_legal_for_leader(card, leader)
+            if reason is not None:
+                # Ignore user banned_cards when validating external opponent/human decks
+                if check_user_constraints or "user banned_cards" not in reason:
+                    errors.append(reason)
+            if not isinstance(qty, int) or qty < 1:
+                errors.append(f"{card_id} must have a positive integer quantity.")
+            elif qty > card.copy_limit:
+                errors.append(f"{card_id} allows at most {card.copy_limit} copies (got {qty}).")
+            if card.is_2k_counter:
+                count_2k += qty
+            if card.is_non_counter:
+                count_non_counter += qty
+
+        has_card = lambda cn: cn == deck.leader or deck.cards.get(cn, 0) > 0
+        for first, second in self.catalog.banned_pairs:
+            if has_card(first) and has_card(second):
+                errors.append(f"{first} and {second} cannot be included in the same deck.")
+
+        if card_count != DECK_SIZE:
+            errors.insert(0, f"The deck must contain exactly {DECK_SIZE} cards (currently {card_count}).")
+
+        if check_user_constraints:
+            for req_id, min_qty in self.constraints.locked_cards.items():
+                have = deck.cards.get(req_id, 0)
+                if have < min_qty:
+                    errors.append(
+                        f"Locked card {req_id} requires at least {min_qty} copies (got {have})."
+                    )
+            if (
+                self.constraints.min_2k_counters is not None
+                and count_2k < self.constraints.min_2k_counters
+            ):
+                errors.append(
+                    f"Deck has {count_2k} 2000-counter cards (< min_2k_counters={self.constraints.min_2k_counters})."
+                )
+            if (
+                self.constraints.max_non_counters is not None
+                and count_non_counter > self.constraints.max_non_counters
+            ):
+                errors.append(
+                    f"Deck has {count_non_counter} non-counter cards (> max_non_counters={self.constraints.max_non_counters})."
+                )
+        return errors
+
+    def _can_add_card(self, leader_id: str, counts: dict[str, int], card_id: str) -> bool:
+        partners = self.banned_partner_map()
+        blocked = partners.get(card_id)
+        if blocked:
+            if leader_id in blocked:
+                return False
+            if any(counts.get(p, 0) > 0 for p in blocked):
+                return False
+        info = self.catalog.get_card(card_id)
+        if info is None:
+            return False
+        return counts.get(card_id, 0) < info.copy_limit
+
+    def repair(
+        self,
+        leader_id: str,
+        raw_counts: dict[str, int],
+        rng: random.Random,
+        pool: list[CardInfo] | None = None,
+        card_weights: dict[str, float] | None = None,
+    ) -> Deck:
+        """Repair any candidate counts dict into a strictly legal 50-card Deck."""
+        leader = self.catalog.get_card(leader_id)
+        if leader is None:
+            raise ValueError(f"Unknown leader: {leader_id}")
+        pool_cards = pool if pool is not None else self.legal_pool(leader_id)
+        pool_ids = {c.card_number for c in pool_cards}
+        partners = self.banned_partner_map()
+
+        counts: dict[str, int] = {}
+        # 1. Start with locked cards
+        for req_id, req_qty in self.constraints.locked_cards.items():
+            if req_id not in pool_ids:
+                raise ValueError(f"Locked card {req_id} is not legal for {leader_id}")
+            cap = self.catalog.cards[req_id].copy_limit
+            counts[req_id] = min(req_qty, cap)
+
+        # 2. Copy legal counts respecting copy_limit & banned pairs
+        for cn, qty in sorted(raw_counts.items()):
+            if qty <= 0 or cn not in pool_ids:
+                continue
+            blocked = partners.get(cn, set())
+            if leader_id in blocked or any(counts.get(p, 0) > 0 for p in blocked):
+                # Locked card wins over candidate card
+                if any(p in self.constraints.locked_cards for p in blocked) or leader_id in blocked:
+                    continue
+                # Otherwise randomly keep one or prefer existing
+                continue
+            info = self.catalog.cards[cn]
+            base = counts.get(cn, 0)
+            counts[cn] = min(max(base, qty), info.copy_limit)
+
+        # 3. Ensure optional min_2k_counters / max_non_counters feasibility before final fill
+        def _count_2k() -> int:
+            return sum(q for cn, q in counts.items() if self.catalog.cards[cn].is_2k_counter)
+
+        def _count_non_ctr() -> int:
+            return sum(q for cn, q in counts.items() if self.catalog.cards[cn].is_non_counter)
+
+        def _pick_weighted(candidates: list[CardInfo]) -> CardInfo:
+            if not card_weights:
+                return rng.choice(candidates)
+            ws = [max(0.05, float(card_weights.get(c.card_number, 0.5))) for c in candidates]
+            return rng.choices(candidates, weights=ws, k=1)[0]
+
+        # Trim non-counters if exceeding max_non_counters
+        if self.constraints.max_non_counters is not None:
+            while _count_non_ctr() > self.constraints.max_non_counters:
+                reducible = [
+                    cn
+                    for cn, q in counts.items()
+                    if self.catalog.cards[cn].is_non_counter
+                    and q > self.constraints.locked_cards.get(cn, 0)
+                ]
+                if not reducible:
+                    break
+                pick = rng.choice(reducible)
+                counts[pick] -= 1
+                if counts[pick] <= 0:
+                    del counts[pick]
+
+        # Trim down if total > 50
+        while sum(counts.values()) > DECK_SIZE:
+            reducible = [
+                cn for cn, q in counts.items() if q > self.constraints.locked_cards.get(cn, 0)
+            ]
+            if not reducible:
+                raise ValueError(f"Locked cards exceed {DECK_SIZE} cards for {leader_id}")
+            if card_weights:
+                # Prefer dropping weaker cards when trimming
+                inv_ws = [1.0 / max(0.05, float(card_weights.get(cn, 0.5))) for cn in reducible]
+                pick = rng.choices(reducible, weights=inv_ws, k=1)[0]
+            else:
+                pick = rng.choice(reducible)
+            counts[pick] -= 1
+            if counts[pick] <= 0:
+                del counts[pick]
+
+        # Enforce min_2k_counters by adding (or swapping out non-2k unlocked cards)
+        if self.constraints.min_2k_counters is not None:
+            pool_2k = [c for c in pool_cards if c.is_2k_counter]
+            while _count_2k() < self.constraints.min_2k_counters:
+                avail_2k = [c for c in pool_2k if self._can_add_card(leader_id, counts, c.card_number)]
+                if not avail_2k:
+                    break
+                if sum(counts.values()) >= DECK_SIZE:
+                    reducible = [
+                        cn
+                        for cn, q in counts.items()
+                        if not self.catalog.cards[cn].is_2k_counter
+                        and q > self.constraints.locked_cards.get(cn, 0)
+                    ]
+                    if not reducible:
+                        break
+                    drop = rng.choice(reducible)
+                    counts[drop] -= 1
+                    if counts[drop] <= 0:
+                        del counts[drop]
+                add_c = _pick_weighted(avail_2k)
+                counts[add_c.card_number] = counts.get(add_c.card_number, 0) + 1
+
+        # Fill up to exact 50 cards
+        attempts = 0
+        while sum(counts.values()) < DECK_SIZE:
+            attempts += 1
+            if attempts > 5000:
+                raise RuntimeError(f"Failed to fill legal 50-card deck for {leader_id}")
+            allow_non_ctr = (
+                self.constraints.max_non_counters is None
+                or _count_non_ctr() < self.constraints.max_non_counters
+            )
+            avail = [
+                c
+                for c in pool_cards
+                if self._can_add_card(leader_id, counts, c.card_number)
+                and (allow_non_ctr or not c.is_non_counter)
+            ]
+            if not avail:
+                raise RuntimeError(f"No legal cards left to fill deck for {leader_id}")
+            pick = _pick_weighted(avail)
+            room = min(
+                DECK_SIZE - sum(counts.values()),
+                pick.copy_limit - counts.get(pick.card_number, 0),
+            )
+            # Bias adding 1-4 copies together for realistic playset variance without capping >4 cards artificially
+            max_chunk = min(room, 4)
+            add_n = rng.randint(1, max_chunk)
+            counts[pick.card_number] = counts.get(pick.card_number, 0) + add_n
+
+        deck = Deck(leader=leader_id, cards=counts)
+        errs = self.validate(deck)
+        if errs:
+            raise RuntimeError(f"Deck repair produced invalid deck for {leader_id}: {errs}")
+        return deck
+
+    def sample_random_deck(
+        self,
+        leader_id: str,
+        rng: random.Random,
+        pool: list[CardInfo] | None = None,
+        card_weights: dict[str, float] | None = None,
+        prefer_playsets: bool = True,
+    ) -> Deck:
+        """Sample a diverse, strictly legal 50-card deck."""
+        pool_cards = pool if pool is not None else self.legal_pool(leader_id)
+        raw: dict[str, int] = {}
+        # Optionally bias card concentration so decks span both tight playsets and toolboxes
+        if prefer_playsets:
+            n_slots = rng.randint(12, 18)
+            shuffled = list(pool_cards)
+            if card_weights:
+                ws = [max(0.05, float(card_weights.get(c.card_number, 0.5))) for c in shuffled]
+                chosen: list[CardInfo] = []
+                used: set[str] = set()
+                for _ in range(min(n_slots * 2, len(shuffled))):
+                    if len(chosen) >= n_slots:
+                        break
+                    c = rng.choices(shuffled, weights=ws, k=1)[0]
+                    if c.card_number not in used:
+                        used.add(c.card_number)
+                        chosen.append(c)
+            else:
+                rng.shuffle(shuffled)
+                chosen = shuffled[:n_slots]
+            for c in chosen:
+                qty = rng.randint(1, min(c.copy_limit, 4))
+                # Occasionally allow >4 copies when card.copy_limit > 4
+                if c.copy_limit > 4 and rng.random() < 0.25:
+                    qty = rng.randint(5, min(c.copy_limit, 12))
+                raw[c.card_number] = qty
+        return self.repair(leader_id, raw, rng, pool=pool_cards, card_weights=card_weights)
