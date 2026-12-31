@@ -338,7 +338,8 @@
     else parts.push("--mirror-weight", String(p.mirror_weight));
     parts.push("--seed", String(p.seed), "--batch-size", String(p.batch_size));
     parts.push("--artifacts-dir", state.boot?.artifactsDir || ".cache/artifacts");
-    parts.push("--work-dir", `${state.boot?.runsDir || "runs"}/${p.run_name || "exp_v1"}`);
+    const previewName = p.run_name || `${p.mode === "multi" ? "multi" : (p.leader || "run").toLowerCase().replace(/-/g, "_")}_${p.preset}_<timestamp>`;
+    parts.push("--work-dir", `${state.boot?.runsDir || "runs"}/${previewName}`);
     const c = p.constraints;
     const lockedStr = Object.entries(c.locked_cards).map(([k, v]) => `${k}:${v}`).join(",");
     if (lockedStr) parts.push("--locked-cards", lockedStr);
@@ -638,14 +639,14 @@
   async function startRun() {
     try {
       const payload = buildRunPayload();
-      await apiJson("/api/runs/start", {
+      const started = await apiJson("/api/runs/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
       state.lastRunStatus = "running";
       state.pollFailCount = 0;
-      toast("任務已啟動");
+      toast(`任務已啟動：${started.run_name || ""}`);
       switchTab("monitor");
       pollRunStatus();
     } catch (err) {

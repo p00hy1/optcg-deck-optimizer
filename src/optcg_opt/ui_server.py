@@ -320,9 +320,19 @@ class RunManager:
         cmd_override: list[str] | None = None,
     ) -> dict[str, Any]:
         run_name = str(payload.get("run_name") or "").strip()
-        if not run_name:
-            leader_tag = str(payload.get("leader") or "multi").strip().lower().replace("-", "_")
-            run_name = f"{leader_tag}_{time.strftime('%Y%m%d_%H%M%S')}"
+        if not run_name or run_name.lower() == "auto":
+            mode_tag = str(payload.get("mode") or "single").strip().lower()
+            preset_tag = re.sub(
+                r"[^A-Za-z0-9._-]+", "_", str(payload.get("preset") or "standard").strip().lower()
+            ).strip("._-") or "standard"
+            raw_tag = "multi" if mode_tag == "multi" else str(payload.get("leader") or "run").strip().lower().replace("-", "_")
+            leader_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_tag).strip("._-") or "run"
+            base_name = f"{leader_tag}_{preset_tag}_{time.strftime('%Y%m%d_%H%M%S')}"
+            run_name = base_name
+            suffix = 2
+            while (self.runs_dir / run_name).exists():
+                run_name = f"{base_name}_{suffix}"
+                suffix += 1
         if not _is_safe_run_name(run_name):
             raise ValueError("run_name may contain only letters, digits, '.', '_', '-' (no '..').")
 

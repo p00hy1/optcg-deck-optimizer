@@ -431,4 +431,36 @@ def test_multicycle_active_pill_reuse_addr_polling_retry_and_cell3b_reload(ui_ur
     assert cell3b.index("sys.modules.pop") < cell3b.index("from optcg_opt.ui_server import launch_colab_ui")
 
 
+def test_auto_run_name_generation_and_defaults(ui_url):
+    base, _ = ui_url
+    code1, st1 = _http_post(
+        f"{base}/api/runs/start",
+        {"run_name": "", "mode": "single", "leader": "OP18-060", "preset": "deep"},
+    )
+    assert code1 == 202
+    name1 = st1["run_name"]
+    assert re.match(r"^op18_060_deep_\d{8}_\d{6}(_\d+)?$", name1), name1
+    _http_post(f"{base}/api/runs/stop", {})
+
+    code2, st2 = _http_post(
+        f"{base}/api/runs/start",
+        {"run_name": "auto", "mode": "single", "leader": "OP18-060", "preset": "deep"},
+    )
+    assert code2 == 202
+    name2 = st2["run_name"]
+    assert re.match(r"^op18_060_deep_\d{8}_\d{6}(_\d+)?$", name2), name2
+    assert name2 != name1
+    _http_post(f"{base}/api/runs/stop", {})
+
+    html_body = (REPO_ROOT / "src" / "optcg_opt" / "ui_assets" / "index.html").read_text(encoding="utf-8")
+    assert 'id="input-run-name" value=""' in html_body
+
+    nb = json.loads((REPO_ROOT / "notebooks" / "OPTCG_Deck_Optimizer_Colab.ipynb").read_text(encoding="utf-8"))
+    cells = ["".join(c.get("source", [])) for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+    cell4 = next(src for src in cells if src.startswith("#@title 4."))
+    assert 'RUN_NAME = ""' in cell4
+    assert "time.strftime('%Y%m%d_%H%M%S')" in cell4
+
+
+
 
