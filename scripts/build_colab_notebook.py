@@ -203,19 +203,44 @@ if OPEN_WEB_UI:
     if _src_dir not in sys.path:
         sys.path.insert(0, _src_dir)
     _prev_ui_mod = sys.modules.get("optcg_opt.ui_server")
-    if _prev_ui_mod is not None:
-        _prev_srv = getattr(_prev_ui_mod, "_ACTIVE_COLAB_SERVER", None)
-        if _prev_srv is not None:
+    _candidate_srvs = [
+        getattr(_prev_ui_mod, "_ACTIVE_COLAB_SERVER", None) if _prev_ui_mod is not None else None,
+        getattr(sys, "_optcg_active_colab_server", None),
+        globals().get("ui_server"),
+    ]
+    _seen_srv_ids = set()
+    for _prev_srv in _candidate_srvs:
+        if _prev_srv is None or id(_prev_srv) in _seen_srv_ids:
+            continue
+        _seen_srv_ids.add(id(_prev_srv))
+        _prev_ctx = getattr(_prev_srv, "ui_context", None)
+        if _prev_ctx is not None:
             try:
-                _prev_ctx = getattr(_prev_srv, "ui_context", None)
-                if _prev_ctx is not None:
-                    if _prev_ctx.upstream_sync.status().get("status") == "running":
-                        print("WARNING: 上游安全同步仍在背景執行中，重啟 Web UI 可能中斷狀態輪詢。")
-                    _prev_ctx.run_manager.stop()
-                _prev_srv.shutdown()
-                _prev_srv.server_close()
-            except Exception:
+                _prev_sync = getattr(_prev_ctx, "upstream_sync", None)
+                if _prev_sync is not None and _prev_sync.status().get("status") == "running":
+                    print("WARNING: 上游安全同步仍在背景執行中，重啟 Web UI 可能中斷狀態輪詢。")
+            except (AttributeError, RuntimeError, OSError):
                 pass
+            try:
+                _prev_rm = getattr(_prev_ctx, "run_manager", None)
+                if _prev_rm is not None:
+                    _prev_rm.stop()
+            except (AttributeError, RuntimeError, OSError):
+                pass
+        try:
+            _prev_srv.shutdown()
+        except (AttributeError, RuntimeError, OSError):
+            pass
+        try:
+            _prev_srv.server_close()
+        except (AttributeError, RuntimeError, OSError):
+            pass
+    if _prev_ui_mod is not None:
+        try:
+            _prev_ui_mod._ACTIVE_COLAB_SERVER = None
+        except AttributeError:
+            pass
+    sys._optcg_active_colab_server = None
     for _mod_name in list(sys.modules):
         if _mod_name == "optcg_opt" or _mod_name.startswith("optcg_opt."):
             sys.modules.pop(_mod_name, None)

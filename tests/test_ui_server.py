@@ -968,3 +968,68 @@ def test_track5_nonfinite_summary_and_unicode_max_set_and_reload_artifacts(ui_ur
     assert r_stage["done"] is False and r_stage["active"] is True
     assert "(1/3)" in r_stage["label"]
 
+
+def test_launch_colab_ui_port_fallback_and_sys_tracking(tmp_path: Path):
+    import sys as _sys
+
+    import optcg_opt.ui_server as ui_mod
+    from optcg_opt.ui_server import create_ui_server, launch_colab_ui
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True)
+
+    blocker = create_ui_server(ARTIFACTS, runs_dir, host="127.0.0.1", port=0)
+    blocker_port = int(blocker.server_address[1])
+    blocker_thread = threading.Thread(target=blocker.serve_forever, daemon=True)
+    blocker_thread.start()
+
+    srv1 = None
+    srv2 = None
+    try:
+        # 1. Requested port is busy -> falls back to next free port and serves API.
+        srv1 = launch_colab_ui(ARTIFACTS, runs_dir, port=blocker_port)
+        fallback_port = int(srv1.server_address[1])
+        assert fallback_port != blocker_port
+        code, raw, _ = _http_get(f"http://127.0.0.1:{fallback_port}/api/bootstrap")
+        assert code == 200
+        assert json.loads(raw)["leaders"]
+
+        # 2. Simulate sys.modules.pop wiping module global while sys._optcg_active_colab_server remains.
+        ui_mod._ACTIVE_COLAB_SERVER = None
+        assert getattr(_sys, "_optcg_active_colab_server", None) is srv1
+
+        srv2 = launch_colab_ui(ARTIFACTS, runs_dir, port=fallback_port)
+        assert int(srv2.server_address[1]) == fallback_port
+        assert srv2 is not srv1
+        code2, _, _ = _http_get(f"http://127.0.0.1:{fallback_port}/api/bootstrap")
+        assert code2 == 200
+    finally:
+        for s in (srv2, srv1, blocker):
+            if s is None:
+                continue
+            try:
+                s.shutdown()
+            except OSError:
+                pass
+            try:
+                s.server_close()
+            except OSError:
+                pass
+        ui_mod._ACTIVE_COLAB_SERVER = None
+        _sys._optcg_active_colab_server = None  # type: ignore[attr-defined]
+
+
+def test_colab_cell_3b_defensive_shutdown_guards():
+    nb = json.loads(
+        (Path(__file__).resolve().parents[1] / "notebooks" / "OPTCG_Deck_Optimizer_Colab.ipynb").read_text(
+            encoding="utf-8"
+        )
+    )
+    cells = ["".join(c.get("source", [])) for c in nb["cells"] if c.get("cell_type") == "code"]
+    cell3b = next(src for src in cells if src.startswith("#@title 3B."))
+    assert 'getattr(_prev_ctx, "upstream_sync", None)' in cell3b
+    assert 'getattr(sys, "_optcg_active_colab_server", None)' in cell3b
+    assert 'globals().get("ui_server")' in cell3b
+    assert "_ACTIVE_COLAB_SERVER" in cell3b
+    assert cell3b.index("_prev_srv.shutdown()") < cell3b.index("sys.modules.pop")
+    assert cell3b.index("sys.modules.pop") < cell3b.index("from optcg_opt.ui_server import launch_colab_ui")

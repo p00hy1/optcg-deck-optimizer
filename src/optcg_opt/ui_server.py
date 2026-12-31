@@ -7,6 +7,7 @@ and locally via `optcg-opt ui`. Uses only the Python standard library.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import mimetypes
@@ -1794,6 +1795,26 @@ def create_ui_server(
     return server
 
 
+def _shutdown_colab_server(srv: Any) -> None:
+    """Safely stop any run manager and close a prior Colab UI server."""
+    ctx = getattr(srv, "ui_context", None)
+    if ctx is not None:
+        rm = getattr(ctx, "run_manager", None)
+        if rm is not None:
+            try:
+                rm.stop()
+            except (OSError, RuntimeError, AttributeError):
+                pass
+    try:
+        srv.shutdown()
+    except (OSError, RuntimeError, AttributeError):
+        pass
+    try:
+        srv.server_close()
+    except (OSError, RuntimeError, AttributeError):
+        pass
+
+
 def launch_colab_ui(
     artifacts_dir: str | Path,
     runs_dir: str | Path,
@@ -1804,23 +1825,47 @@ def launch_colab_ui(
 ) -> ThreadingHTTPServer:
     """Start the UI server in a background thread and display it inside Google Colab."""
     global _ACTIVE_COLAB_SERVER
-    if _ACTIVE_COLAB_SERVER is not None:
-        try:
-            ctx = getattr(_ACTIVE_COLAB_SERVER, "ui_context", None)
-            if ctx is not None:
-                ctx.run_manager.stop()
-            _ACTIVE_COLAB_SERVER.shutdown()
-            _ACTIVE_COLAB_SERVER.server_close()
-        except OSError:
-            pass
-        _ACTIVE_COLAB_SERVER = None
+    seen_ids: set[int] = set()
+    for srv in (_ACTIVE_COLAB_SERVER, getattr(sys, "_optcg_active_colab_server", None)):
+        if srv is None or id(srv) in seen_ids:
+            continue
+        seen_ids.add(id(srv))
+        _shutdown_colab_server(srv)
+    _ACTIVE_COLAB_SERVER = None
+    sys._optcg_active_colab_server = None  # type: ignore[attr-defined]
 
-    server = create_ui_server(artifacts_dir, runs_dir, host="127.0.0.1", port=port)
+    requested_port = int(port)
+    candidate_ports: list[int] = [requested_port]
+    if requested_port != 0:
+        candidate_ports.extend(range(requested_port + 1, min(requested_port + 21, 65536)))
+        candidate_ports.append(0)
+
+    server: ThreadingHTTPServer | None = None
+    last_exc: OSError | None = None
+    for cand_port in candidate_ports:
+        try:
+            server = create_ui_server(artifacts_dir, runs_dir, host="127.0.0.1", port=cand_port)
+            break
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE or cand_port == 0:
+                raise
+            last_exc = exc
+    if server is None:
+        if last_exc is not None:
+            raise last_exc
+        raise OSError(errno.EADDRINUSE, f"Unable to bind Web UI port starting from {requested_port}")
+
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     _ACTIVE_COLAB_SERVER = server
+    sys._optcg_active_colab_server = server  # type: ignore[attr-defined]
 
     actual_port = int(server.server_address[1])
+    if requested_port != 0 and actual_port != requested_port:
+        print(
+            f"[ui] Port {requested_port} is already in use; started Web UI on port {actual_port}.",
+            flush=True,
+        )
     try:
         from google.colab import output  # type: ignore[import-not-found]
 
