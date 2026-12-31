@@ -461,6 +461,12 @@ def test_auto_run_name_generation_and_defaults(ui_url):
     assert 'RUN_NAME = ""' in cell4
     assert "time.strftime('%Y%m%d_%H%M%S')" in cell4
 
+    cell5 = next(src for src in cells if src.startswith("#@title 5."))
+    assert "subprocess.Popen" in cell5
+    assert '"-u"' in cell5
+    assert "PYTHONPATH" in cell5
+    assert "flush=True" in cell5
+
 
 
 
