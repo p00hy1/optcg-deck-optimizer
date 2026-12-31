@@ -14,6 +14,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from .legality import CardCatalog, Deck
+from .web_report import generate_interactive_dashboard
 
 
 def _fmt_pct(val: float | None) -> str:
@@ -198,8 +199,13 @@ def generate_all_reports(
     ppo_cycles: list[dict[str, Any]],
     polish_log: list[dict[str, Any]],
     promoted_adapter: str | None,
+    format_name: str = "standard",
+    objective: str = "weighted",
+    minimax_alpha: float = 0.25,
+    search_mode: str = "hybrid_bandit",
+    constraints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Write all 5 output deliverables and return a dict of generated file paths."""
+    """Write all output deliverables (including offline dashboard.html) and return file paths."""
     reports_dir.mkdir(parents=True, exist_ok=True)
     replays_dir = reports_dir / "replays"
     replays_dir.mkdir(parents=True, exist_ok=True)
@@ -281,7 +287,7 @@ def generate_all_reports(
     md_lines = [
         f"# OPTCG Optimal Decklist Report — {leader_name}",
         "",
-        f"- **Preset**: `{preset_name}`",
+        f"- **Preset**: `{preset_name}` | **Format**: `{format_name}` | **Search Mode**: `{search_mode}` | **Objective**: `{objective}` (α={minimax_alpha:.2f})",
         f"- **Champion ID**: `{champion.short_id()}`",
         (
             f"- **Held-out Meta Win Rate**: **{champ_val['weighted_wr']*100:.2f}%** "
@@ -341,8 +347,9 @@ def generate_all_reports(
 
     md_lines += [
         "",
-        "## 4. Visual Charts",
+        "## 4. Visual Charts & Interactive Dashboard",
         "",
+        "- `dashboard.html` — Offline self-contained interactive report (zero CDN)",
         "- `evolution_curve.png` — Best & mean Meta win rate across co-evolution stages",
         "- `card_slot_heatmap.png` — Population average copy counts across generations",
         "- `human_vs_ai_diff.png` — Copy-count differences vs human tournament baseline",
@@ -381,6 +388,11 @@ def generate_all_reports(
         "leader": leader_id,
         "leader_name": leader_info.name if leader_info else leader_id,
         "preset": preset_name,
+        "format_name": format_name,
+        "objective": objective,
+        "minimax_alpha": minimax_alpha,
+        "search_mode": search_mode,
+        "constraints": constraints or {},
         "champion_id": champion.short_id(),
         "champion_cards": dict(champion.cards),
         "champion_profile": profile,
@@ -394,6 +406,12 @@ def generate_all_reports(
     }
     summary_json_path.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
 
+    dashboard_path = generate_interactive_dashboard(
+        summary_payload,
+        reports_dir / "dashboard.html",
+        champion.to_sim_text(),
+    )
+
     return {
         "champion_deck_txt": str(deck_txt_path),
         "matchup_matrix_csv": str(matchup_csv_path),
@@ -403,5 +421,6 @@ def generate_all_reports(
         "human_vs_ai_diff_png": str(diff_png),
         "summary_md": str(summary_md_path),
         "summary_json": str(summary_json_path),
+        "dashboard_html": str(dashboard_path),
         "replays_dir": str(replays_dir),
     }

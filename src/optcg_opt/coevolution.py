@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from .advanced_search import bandit_screen_full_pool
 from .analysis import (
     AblationAnalyzer,
     human_vs_champion_diff,
@@ -80,7 +82,11 @@ class CoEvolutionOrchestrator:
 
         self.artifacts_dir = Path(cfg.artifacts_dir)
         self.catalog = CardCatalog.from_json(self.artifacts_dir / "legality-catalog.json")
-        self.validator = DeckValidator(self.catalog, constraints=cfg.constraints)
+        self.validator = DeckValidator(
+            self.catalog,
+            constraints=cfg.constraints,
+            format_name=cfg.format_name,
+        )
         self.human_deck = self.catalog.default_community_deck(cfg.leader)
 
         mirror_cards = self.human_deck.cards if self.human_deck is not None else None
@@ -108,6 +114,11 @@ class CoEvolutionOrchestrator:
         state = _load_json_if_exists(state_path) or {
             "leader": self.cfg.leader,
             "preset": preset.name,
+            "format_name": self.cfg.format_name,
+            "objective": self.cfg.objective,
+            "minimax_alpha": self.cfg.minimax_alpha,
+            "search_mode": self.cfg.search_mode,
+            "constraints": asdict(self.cfg.constraints.normalized()),
             "history": [],
             "ppo_cycles": [],
             "promoted_adapter_path": None,
@@ -147,10 +158,16 @@ class CoEvolutionOrchestrator:
             if screen_data is None:
                 print(
                     f"[stage1-screen] Screening legal pool for {self.cfg.leader} "
-                    f"(seeds={preset.screen_seeds}, device={self.device})...",
+                    f"(format={self.cfg.format_name}, mode={self.cfg.search_mode}, "
+                    f"seeds={preset.screen_seeds}, device={self.device})...",
                     flush=True,
                 )
-                scores, ranked, anchor = screen_full_pool(
+                screen_fn = (
+                    bandit_screen_full_pool
+                    if self.cfg.search_mode == "hybrid_bandit"
+                    else screen_full_pool
+                )
+                scores, ranked, anchor = screen_fn(
                     self.cfg.leader,
                     evaluator,
                     self.validator,
@@ -175,7 +192,9 @@ class CoEvolutionOrchestrator:
             s1_ga_state = _load_json_if_exists(s1_ga_ckpt)
             if s1_ga_state is None or s1_ga_state.get("completed_generations", 0) < preset.generations_stage1:
                 print(
-                    f"[stage1-ga] Running GA search ({preset.generations_stage1} gens, pop={preset.population_size})...",
+                    f"[stage1-ga] Running GA search ({preset.generations_stage1} gens, "
+                    f"pop={preset.population_size}, mode={self.cfg.search_mode}, "
+                    f"objective={self.cfg.objective})...",
                     flush=True,
                 )
                 s1_ga_state = run_ga_search(
@@ -194,6 +213,9 @@ class CoEvolutionOrchestrator:
                     candidate_meta=pilot_meta,
                     resume_state=s1_ga_state,
                     on_checkpoint=lambda st: atomic_write_json(s1_ga_ckpt, st),
+                    search_mode=self.cfg.search_mode,
+                    objective=self.cfg.objective,
+                    minimax_alpha=self.cfg.minimax_alpha,
                 )
                 atomic_write_json(s1_ga_ckpt, s1_ga_state)
 
@@ -217,6 +239,8 @@ class CoEvolutionOrchestrator:
                         f"training LoRA pilot over {len(top_decks)} top decks...",
                         flush=True,
                     )
+                    if hasattr(evaluator, "offload_specialists_to_cpu"):
+                        evaluator.offload_specialists_to_cpu()
                     ppo_data = train_ppo_lora_pilot(
                         env=env,
                         evaluator=evaluator,
@@ -228,6 +252,8 @@ class CoEvolutionOrchestrator:
                         seed_prefix=f"s2-ppo-c{cycle}-{self.cfg.seed}",
                         rng_seed=self.cfg.seed + 200 + cycle * 17,
                     )
+                    if hasattr(evaluator, "offload_specialists_to_cpu"):
+                        evaluator.offload_specialists_to_cpu()
                     atomic_write_json(ppo_ckpt, ppo_data)
                 if ppo_data.get("promoted") and ppo_data.get("promoted_adapter_path"):
                     state["promoted_adapter_path"] = ppo_data["promoted_adapter_path"]
@@ -242,7 +268,8 @@ class CoEvolutionOrchestrator:
                 if s3_state is None or s3_state.get("completed_generations", 0) < preset.generations_stage3:
                     print(
                         f"[stage3-ga] Cycle {cycle + 1}/{preset.coevolution_cycles}: "
-                        f"refined GA ({preset.generations_stage3} gens)...",
+                        f"refined GA ({preset.generations_stage3} gens, mode={self.cfg.search_mode}, "
+                        f"objective={self.cfg.objective})...",
                         flush=True,
                     )
                     s3_state = run_ga_search(
@@ -262,6 +289,9 @@ class CoEvolutionOrchestrator:
                         candidate_meta=pilot_meta,
                         resume_state=s3_state,
                         on_checkpoint=lambda st, p=s3_ckpt: atomic_write_json(p, st),
+                        search_mode=self.cfg.search_mode,
+                        objective=self.cfg.objective,
+                        minimax_alpha=self.cfg.minimax_alpha,
                     )
                     atomic_write_json(s3_ckpt, s3_state)
                 current_elites = [
@@ -273,12 +303,13 @@ class CoEvolutionOrchestrator:
                 )
                 full_history.extend(s3_state["history"])
 
-            # --- Phase 3: Greedy coordinate copy polish (> 2 SE gate) ---
+            # --- Phase 3: Greedy coordinate copy polish (paired statistical gate) ---
             polish_ckpt = self.ckpt_dir / "polish.json"
             polish_data = _load_json_if_exists(polish_ckpt)
             if polish_data is None:
                 print(
-                    f"[polish] Running greedy coordinate polish (max_steps={preset.polish_max_steps}, seeds={preset.polish_seeds})...",
+                    f"[polish] Running greedy coordinate polish (max_steps={preset.polish_max_steps}, "
+                    f"seeds={preset.polish_seeds}, objective={self.cfg.objective})...",
                     flush=True,
                 )
                 polished_deck, polish_log = run_coordinate_polish(
@@ -292,6 +323,9 @@ class CoEvolutionOrchestrator:
                     candidate_model=pilot_model,
                     candidate_meta=pilot_meta,
                     rng_seed=self.cfg.seed + 505,
+                    search_mode=self.cfg.search_mode,
+                    objective=self.cfg.objective,
+                    minimax_alpha=self.cfg.minimax_alpha,
                 )
                 polish_data = {
                     "champion": {"leader": polished_deck.leader, "cards": dict(polished_deck.cards)},
@@ -417,7 +451,8 @@ class CoEvolutionOrchestrator:
                 }
                 atomic_write_json(attr_ckpt, attr_data)
 
-        # --- Reporting (all 5 deliverables) ---
+        # --- Reporting (all deliverables including interactive dashboard.html) ---
+        constraints_dict = asdict(self.cfg.constraints.normalized())
         report_paths = generate_all_reports(
             reports_dir=self.reports_dir,
             leader_id=self.cfg.leader,
@@ -431,12 +466,25 @@ class CoEvolutionOrchestrator:
             ppo_cycles=state["ppo_cycles"],
             polish_log=polish_data["log"],
             promoted_adapter=state.get("promoted_adapter_path"),
+            format_name=self.cfg.format_name,
+            objective=self.cfg.objective,
+            minimax_alpha=self.cfg.minimax_alpha,
+            search_mode=self.cfg.search_mode,
+            constraints=constraints_dict,
         )
         summary = {
+            "leader": self.cfg.leader,
+            "format_name": self.cfg.format_name,
+            "objective": self.cfg.objective,
+            "minimax_alpha": self.cfg.minimax_alpha,
+            "search_mode": self.cfg.search_mode,
+            "constraints": constraints_dict,
             "champion_id": champion.short_id(),
             "champion_cards": dict(champion.cards),
             "heldout_wr": val_data["champion"]["weighted_wr"],
             "heldout_se": val_data["champion"]["weighted_se"],
+            "ci95_low": val_data["champion"]["ci95_low"],
+            "ci95_high": val_data["champion"]["ci95_high"],
             "vs_human_paired": val_data.get("vs_human_paired"),
             "promoted_adapter_path": state.get("promoted_adapter_path"),
             "report_paths": report_paths,

@@ -15,6 +15,7 @@ from .config import (
     DEFAULT_META_PATH,
     DEFAULT_PRESETS_PATH,
     ConstraintsConfig,
+    MultiLeaderConfig,
     RunConfig,
     load_meta_opponents,
     load_preset,
@@ -22,8 +23,10 @@ from .config import (
 from .env import NativeRustEnv
 from .legality import CardCatalog, Deck, DeckValidator
 from .model import load_compact_pack, resolve_device, score_decisions_batch
+from .multi_leader import MultiLeaderOrchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_EXTRA_META_PATH = REPO_ROOT / "configs" / "meta_extra.yaml"
 
 
 def _parse_locked_cards(raw: str) -> dict[str, int]:
@@ -45,8 +48,61 @@ def _parse_locked_cards(raw: str) -> dict[str, int]:
     return out
 
 
-def _parse_banned_cards(raw: str) -> list[str]:
+def _parse_upper_csv(raw: str) -> list[str]:
     return [p.strip().upper() for p in raw.split(",") if p.strip()]
+
+
+def _parse_banned_cards(raw: str) -> list[str]:
+    return _parse_upper_csv(raw)
+
+
+def _resolve_meta_path(meta_config: str | None, format_name: str) -> Path:
+    if meta_config is not None and str(meta_config).strip():
+        return Path(meta_config)
+    return DEFAULT_EXTRA_META_PATH if format_name == "extra" else DEFAULT_META_PATH
+
+
+def _build_constraints(args: argparse.Namespace) -> ConstraintsConfig:
+    return ConstraintsConfig(
+        locked_cards=_parse_locked_cards(args.locked_cards),
+        banned_cards=_parse_banned_cards(args.banned_cards),
+        min_2k_counters=args.min_2k_counters,
+        max_non_counters=args.max_non_counters,
+        allowed_sets=_parse_upper_csv(args.allowed_sets),
+        max_set_number=args.max_set_number,
+    )
+
+
+def _add_shared_opt_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--preset", default="standard", choices=["quick", "standard", "deep"])
+    subparser.add_argument("--work-dir", required=True, help="Output/checkpoint directory (Drive path in Colab)")
+    subparser.add_argument("--artifacts-dir", required=True, help="Cached engine & model directory")
+    subparser.add_argument("--format", default="standard", choices=["standard", "extra"])
+    subparser.add_argument("--objective", default="weighted", choices=["weighted", "minimax_blend"])
+    subparser.add_argument("--minimax-alpha", type=float, default=0.25)
+    subparser.add_argument(
+        "--search-mode",
+        default="hybrid_bandit",
+        choices=["hybrid_bandit", "classic"],
+    )
+    subparser.add_argument(
+        "--meta-config",
+        default=None,
+        help="Optional meta YAML/JSON path (defaults to meta_standard.yaml or meta_extra.yaml for --format extra)",
+    )
+    subparser.add_argument("--presets-path", default=str(DEFAULT_PRESETS_PATH))
+    subparser.add_argument("--no-mirror", action="store_true")
+    subparser.add_argument("--mirror-weight", type=float, default=0.12)
+    subparser.add_argument("--seed", type=int, default=42)
+    subparser.add_argument("--workers", type=int, default=0)
+    subparser.add_argument("--batch-size", type=int, default=256)
+    subparser.add_argument("--device", default="auto")
+    subparser.add_argument("--locked-cards", default="", help="Comma-separated e.g. OP18-093:5,OP18-064:4")
+    subparser.add_argument("--banned-cards", default="", help="Comma-separated e.g. OP05-077")
+    subparser.add_argument("--allowed-sets", default="", help="Comma-separated set prefixes e.g. OP13,OP18,EB05")
+    subparser.add_argument("--max-set-number", type=int, default=None, help="Optional OP set cap e.g. 13")
+    subparser.add_argument("--min-2k-counters", type=int, default=None)
+    subparser.add_argument("--max-non-counters", type=int, default=None)
 
 
 def cmd_setup(args: argparse.Namespace) -> None:
@@ -146,13 +202,9 @@ def cmd_parity_check(args: argparse.Namespace) -> None:
 
 def cmd_run(args: argparse.Namespace) -> None:
     preset = load_preset(args.preset, Path(args.presets_path))
-    meta_opps = load_meta_opponents(Path(args.meta_config))
-    constraints = ConstraintsConfig(
-        locked_cards=_parse_locked_cards(args.locked_cards),
-        banned_cards=_parse_banned_cards(args.banned_cards),
-        min_2k_counters=args.min_2k_counters,
-        max_non_counters=args.max_non_counters,
-    )
+    meta_path = _resolve_meta_path(args.meta_config, args.format)
+    meta_opps = load_meta_opponents(meta_path)
+    constraints = _build_constraints(args)
     cfg = RunConfig(
         leader=args.leader.strip().upper(),
         preset=preset,
@@ -166,8 +218,44 @@ def cmd_run(args: argparse.Namespace) -> None:
         batch_size=args.batch_size,
         device=args.device,
         constraints=constraints,
+        format_name=args.format,
+        objective=args.objective,
+        minimax_alpha=args.minimax_alpha,
+        search_mode=args.search_mode,
     )
     orch = CoEvolutionOrchestrator(cfg)
+    summary = orch.run()
+    print(json.dumps(summary, indent=2))
+
+
+def cmd_run_multi(args: argparse.Namespace) -> None:
+    leaders = _parse_upper_csv(args.leaders)
+    if not leaders:
+        raise SystemExit("--leaders must specify at least one Leader ID.")
+    preset = load_preset(args.preset, Path(args.presets_path))
+    meta_path = _resolve_meta_path(args.meta_config, args.format)
+    meta_opps = load_meta_opponents(meta_path)
+    constraints = _build_constraints(args)
+    cfg = MultiLeaderConfig(
+        leaders=leaders,
+        preset=preset,
+        work_dir=Path(args.work_dir).resolve(),
+        artifacts_dir=Path(args.artifacts_dir).resolve(),
+        meta_opponents=meta_opps,
+        dynamic_meta_rounds=max(1, int(args.dynamic_meta_rounds)),
+        include_mirror=not args.no_mirror,
+        mirror_weight=args.mirror_weight,
+        format_name=args.format,
+        objective=args.objective,
+        minimax_alpha=args.minimax_alpha,
+        search_mode=args.search_mode,
+        seed=args.seed,
+        workers=args.workers,
+        batch_size=args.batch_size,
+        device=args.device,
+        constraints=constraints,
+    )
+    orch = MultiLeaderOrchestrator(cfg)
     summary = orch.run()
     print(json.dumps(summary, indent=2))
 
@@ -198,23 +286,27 @@ def main(argv: list[str] | None = None) -> None:
     p_par.set_defaults(func=cmd_parity_check)
 
     p_run = sub.add_parser("run", help="Run full co-evolution decklist optimization (auto-resumes)")
-    p_run.add_argument("--leader", required=True, help="Standard-legal Leader card ID, e.g. OP18-060")
-    p_run.add_argument("--preset", default="standard", choices=["quick", "standard", "deep"])
-    p_run.add_argument("--work-dir", required=True, help="Output/checkpoint directory (Drive path in Colab)")
-    p_run.add_argument("--artifacts-dir", required=True, help="Cached engine & model directory")
-    p_run.add_argument("--meta-config", default=str(DEFAULT_META_PATH))
-    p_run.add_argument("--presets-path", default=str(DEFAULT_PRESETS_PATH))
-    p_run.add_argument("--no-mirror", action="store_true")
-    p_run.add_argument("--mirror-weight", type=float, default=0.12)
-    p_run.add_argument("--seed", type=int, default=42)
-    p_run.add_argument("--workers", type=int, default=0)
-    p_run.add_argument("--batch-size", type=int, default=256)
-    p_run.add_argument("--device", default="auto")
-    p_run.add_argument("--locked-cards", default="", help="Comma-separated e.g. OP18-093:5,OP18-064:4")
-    p_run.add_argument("--banned-cards", default="", help="Comma-separated e.g. OP05-077")
-    p_run.add_argument("--min-2k-counters", type=int, default=None)
-    p_run.add_argument("--max-non-counters", type=int, default=None)
+    p_run.add_argument("--leader", required=True, help="Legal Leader card ID, e.g. OP18-060")
+    _add_shared_opt_args(p_run)
     p_run.set_defaults(func=cmd_run)
+
+    p_multi = sub.add_parser(
+        "run-multi",
+        help="Optimize multiple Leaders with optional dynamic meta rounds & H2H matrix",
+    )
+    p_multi.add_argument(
+        "--leaders",
+        required=True,
+        help="Comma-separated Leader card IDs, e.g. OP18-060,OP18-021,OP13-004",
+    )
+    p_multi.add_argument(
+        "--dynamic-meta-rounds",
+        type=int,
+        default=1,
+        help="Number of alternating dynamic meta rounds (default: 1)",
+    )
+    _add_shared_opt_args(p_multi)
+    p_multi.set_defaults(func=cmd_run_multi)
 
     args = parser.parse_args(argv)
     args.func(args)

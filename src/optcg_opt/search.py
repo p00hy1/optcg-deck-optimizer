@@ -10,10 +10,48 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .advanced_search import (
+    compute_objective_score,
+    map_elites_select,
+    synergy_package_mutate,
+)
 from .analysis import paired_difference
 from .evaluator import EvalResult, PairedEvaluator
 from .legality import CardInfo, Deck, DeckValidator
 from .model import CompactScorerPyTorch, LoadedPackMeta
+
+_VALID_SEARCH_MODES = ("hybrid_bandit", "classic")
+_SYNERGY_MUTATION_PROB = 0.35
+
+
+def _normalize_search_mode(search_mode: str) -> str:
+    mode = search_mode.strip().lower()
+    if mode not in _VALID_SEARCH_MODES:
+        raise ValueError(
+            f"Unknown search_mode {search_mode!r}; expected 'hybrid_bandit' or 'classic'."
+        )
+    return mode
+
+
+def _mutate_for_mode(
+    deck: Deck,
+    validator: DeckValidator,
+    rng: random.Random,
+    pool: list[CardInfo],
+    card_weights: dict[str, float],
+    search_mode: str,
+) -> Deck:
+    if search_mode == "hybrid_bandit" and rng.random() < _SYNERGY_MUTATION_PROB:
+        return synergy_package_mutate(deck, validator, rng, pool, card_weights)
+    return mutate_deck(deck, validator, rng, pool, card_weights)
+
+
+def _min_matchup_wr(res: EvalResult) -> tuple[float | None, str | None]:
+    played = [(m.win_rate, m.opponent_id) for m in res.per_matchup if m.games > 0]
+    if not played:
+        return None, None
+    wr, opp_id = min(played, key=lambda pair: (pair[0], pair[1]))
+    return float(wr), opp_id
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -334,9 +372,17 @@ def _tournament_select(
     ranked: list[tuple[Deck, EvalResult]],
     rng: random.Random,
     k: int = 3,
+    *,
+    objective: str = "weighted",
+    minimax_alpha: float = 0.25,
 ) -> Deck:
     sample = rng.sample(ranked, k=min(k, len(ranked)))
-    sample.sort(key=lambda item: item[1].weighted_wr, reverse=True)
+    sample.sort(
+        key=lambda item: compute_objective_score(
+            item[1], objective=objective, minimax_alpha=minimax_alpha
+        ),
+        reverse=True,
+    )
     return sample[0][0]
 
 
@@ -358,8 +404,18 @@ def run_ga_search(
     candidate_meta: LoadedPackMeta | None = None,
     resume_state: dict[str, Any] | None = None,
     on_checkpoint: Callable[[dict[str, Any]], None] | None = None,
+    search_mode: str = "hybrid_bandit",
+    objective: str = "weighted",
+    minimax_alpha: float = 0.25,
 ) -> dict[str, Any]:
     """Run paired-seed evolutionary search with Successive Halving and generation checkpoints."""
+    mode = _normalize_search_mode(search_mode)
+    obj = objective.strip().lower()
+    if obj not in ("weighted", "minimax_blend"):
+        raise ValueError(
+            f"Unknown objective {objective!r}; expected 'weighted' or 'minimax_blend'."
+        )
+
     pool = validator.legal_pool(leader_id)
     weights = _card_sampling_weights(card_scores, pool)
     rng = random.Random(rng_seed)
@@ -373,6 +429,7 @@ def run_ga_search(
         # Restore best decks cleanly
         best_deck = _deck_from_dict(resume_state["best_deck"])
         best_wr = float(resume_state["best_wr"])
+        best_score = float(resume_state.get("best_score", best_wr))
         elite_decks = [_deck_from_dict(d) for d in resume_state.get("elites", [])]
     else:
         start_gen = 0
@@ -382,6 +439,7 @@ def run_ga_search(
         history = []
         best_deck = population[0]
         best_wr = -1.0
+        best_score = -1.0
         elite_decks = list(population[:elites])
 
     stages = [max(1, int(s)) for s in halving_seeds]
@@ -403,7 +461,12 @@ def run_ga_search(
             )
             ranked = sorted(
                 zip(survivors, res_list),
-                key=lambda item: (item[1].weighted_wr, -item[1].weighted_se),
+                key=lambda item: (
+                    compute_objective_score(
+                        item[1], objective=obj, minimax_alpha=minimax_alpha
+                    ),
+                    -item[1].weighted_se,
+                ),
                 reverse=True,
             )
             last_results = ranked
@@ -412,6 +475,10 @@ def run_ga_search(
                 survivors = [d for d, _ in ranked[:keep]]
 
         gen_best_deck, gen_best_res = last_results[0]
+        gen_best_score = compute_objective_score(
+            gen_best_res, objective=obj, minimax_alpha=minimax_alpha
+        )
+        gen_min_wr, _ = _min_matchup_wr(gen_best_res)
         mean_wr = sum(r.weighted_wr for _, r in last_results) / max(1, len(last_results))
         uniq_cards = len({cid for d in population for cid in d.cards})
         avg_copies: dict[str, float] = {}
@@ -421,18 +488,34 @@ def run_ga_search(
         denom = float(max(1, len(last_results)))
         avg_copies = {k: v / denom for k, v in avg_copies.items()}
 
-        if gen_best_res.weighted_wr >= best_wr:
+        if gen_best_score >= best_score:
+            best_score = gen_best_score
             best_wr = gen_best_res.weighted_wr
             best_deck = gen_best_deck.copy()
 
-        elite_decks = [d.copy() for d, _ in last_results[:elites]]
+        if mode == "hybrid_bandit":
+            elite_decks = [
+                d.copy()
+                for d in map_elites_select(
+                    last_results,
+                    validator.catalog,
+                    elites,
+                    objective=obj,
+                    minimax_alpha=minimax_alpha,
+                )
+            ]
+        else:
+            elite_decks = [d.copy() for d, _ in last_results[:elites]]
+
         history.append(
             {
                 "stage": stage_name,
                 "gen": gen,
                 "best_wr": gen_best_res.weighted_wr,
+                "best_score": gen_best_score,
                 "best_se": gen_best_res.weighted_se,
                 "mean_wr": mean_wr,
+                "min_matchup_wr": gen_min_wr,
                 "unique_cards_in_pop": uniq_cards,
                 "best_deck_id": gen_best_deck.short_id(),
                 "best_deck_cards": dict(gen_best_deck.cards),
@@ -442,7 +525,8 @@ def run_ga_search(
         )
         print(
             f"[{stage_name}] gen {gen + 1}/{generations}: best={gen_best_res.weighted_wr:.3f} "
-            f"(±{gen_best_res.weighted_se:.3f}) mean={mean_wr:.3f} uniq_cards={uniq_cards}",
+            f"(±{gen_best_res.weighted_se:.3f}, score={gen_best_score:.3f}, mode={mode}) "
+            f"mean={mean_wr:.3f} uniq_cards={uniq_cards}",
             flush=True,
         )
 
@@ -453,23 +537,31 @@ def run_ga_search(
         while len(next_pop) < population_size and attempts < population_size * 12:
             attempts += 1
             if len(last_results) >= 2 and rng.random() < 0.55:
-                p1 = _tournament_select(last_results, rng)
-                p2 = _tournament_select(last_results, rng)
+                p1 = _tournament_select(
+                    last_results, rng, objective=obj, minimax_alpha=minimax_alpha
+                )
+                p2 = _tournament_select(
+                    last_results, rng, objective=obj, minimax_alpha=minimax_alpha
+                )
                 child = crossover_decks(p1, p2, validator, rng, pool, weights)
                 if rng.random() < 0.65:
-                    child = mutate_deck(child, validator, rng, pool, weights)
+                    child = _mutate_for_mode(child, validator, rng, pool, weights, mode)
             elif rng.random() < 0.12:
                 # Fresh random injection keeps diversity alive
                 child = validator.sample_random_deck(leader_id, rng, pool=pool, card_weights=None)
             else:
-                parent = _tournament_select(last_results, rng)
-                child = mutate_deck(parent, validator, rng, pool, weights)
+                parent = _tournament_select(
+                    last_results, rng, objective=obj, minimax_alpha=minimax_alpha
+                )
+                child = _mutate_for_mode(parent, validator, rng, pool, weights, mode)
             fp = child.fingerprint()
             if fp not in seen:
                 seen.add(fp)
                 next_pop.append(child)
         while len(next_pop) < population_size:
-            next_pop.append(mutate_deck(elite_decks[0], validator, rng, pool, weights))
+            next_pop.append(
+                _mutate_for_mode(elite_decks[0], validator, rng, pool, weights, mode)
+            )
         population = next_pop
 
         state = {
@@ -479,6 +571,9 @@ def run_ga_search(
             "elites": [_deck_to_dict(d) for d in elite_decks],
             "best_deck": _deck_to_dict(best_deck),
             "best_wr": best_wr,
+            "best_score": best_score,
+            "objective": obj,
+            "search_mode": mode,
             "history": history,
             "rng_state": repr(rng.getstate()),
         }
@@ -492,6 +587,9 @@ def run_ga_search(
         "elites": [_deck_to_dict(d) for d in elite_decks],
         "best_deck": _deck_to_dict(best_deck),
         "best_wr": best_wr,
+        "best_score": best_score,
+        "objective": obj,
+        "search_mode": mode,
         "history": history,
     }
     return final_state
@@ -511,8 +609,18 @@ def run_coordinate_polish(
     z_threshold: float = 2.0,
     max_neighbors_per_step: int = 24,
     rng_seed: int = 99,
+    search_mode: str = "hybrid_bandit",
+    objective: str = "weighted",
+    minimax_alpha: float = 0.25,
 ) -> tuple[Deck, list[dict[str, Any]]]:
-    """Phase 3: greedy +1/-1 copy polish adopting changes ONLY when paired z >= 2.0."""
+    """Phase 3: greedy +1/-1 copy polish adopting changes under paired statistical gates."""
+    _normalize_search_mode(search_mode)
+    obj = objective.strip().lower()
+    if obj not in ("weighted", "minimax_blend"):
+        raise ValueError(
+            f"Unknown objective {objective!r}; expected 'weighted' or 'minimax_blend'."
+        )
+
     rng = random.Random(rng_seed)
     current = start_deck.copy()
     locked = validator.constraints.locked_cards
@@ -563,15 +671,97 @@ def run_coordinate_polish(
             candidate_meta=candidate_meta,
         )
         base_res = results[0]
-        best_move: tuple[str, str, Deck, float, float, float] | None = None
+        base_obj = compute_objective_score(
+            base_res, objective=obj, minimax_alpha=minimax_alpha
+        )
+        base_min_wr, base_worst_opp = _min_matchup_wr(base_res)
+
+        best_move: tuple[
+            str, str, Deck, float, float, float, float, float | None, float
+        ] | None = None
         for (drop_id, add_id, cand), res in zip(neighbors, results[1:]):
             diff = paired_difference(res.per_game_outcomes, base_res.per_game_outcomes)
-            if best_move is None or diff.delta > best_move[3]:
-                best_move = (drop_id, add_id, cand, diff.delta, diff.se, diff.z_score)
+            cand_obj = compute_objective_score(
+                res, objective=obj, minimax_alpha=minimax_alpha
+            )
+            cand_min_wr, _ = _min_matchup_wr(res)
+            if base_worst_opp is not None:
+                opp_prefix = f"{base_worst_opp}|"
+                base_worst_out = {
+                    k: v
+                    for k, v in base_res.per_game_outcomes.items()
+                    if k.startswith(opp_prefix)
+                }
+                cand_worst_out = {
+                    k: v
+                    for k, v in res.per_game_outcomes.items()
+                    if k.startswith(opp_prefix)
+                }
+                min_pair_z = paired_difference(cand_worst_out, base_worst_out).z_score
+            else:
+                min_pair_z = 0.0
+
+            rank_key = (
+                (diff.delta, cand_obj - base_obj)
+                if obj == "weighted"
+                else (cand_obj - base_obj, diff.delta)
+            )
+            if best_move is None:
+                best_move = (
+                    drop_id,
+                    add_id,
+                    cand,
+                    diff.delta,
+                    diff.se,
+                    diff.z_score,
+                    cand_obj,
+                    cand_min_wr,
+                    min_pair_z,
+                )
+            else:
+                prev_key = (
+                    (best_move[3], best_move[6] - base_obj)
+                    if obj == "weighted"
+                    else (best_move[6] - base_obj, best_move[3])
+                )
+                if rank_key > prev_key:
+                    best_move = (
+                        drop_id,
+                        add_id,
+                        cand,
+                        diff.delta,
+                        diff.se,
+                        diff.z_score,
+                        cand_obj,
+                        cand_min_wr,
+                        min_pair_z,
+                    )
 
         assert best_move is not None
-        drop_id, add_id, cand, delta, se, z_score = best_move
-        accepted = delta > 0.0 and z_score >= z_threshold
+        (
+            drop_id,
+            add_id,
+            cand,
+            delta,
+            se,
+            z_score,
+            cand_obj,
+            cand_min_wr,
+            min_pair_z,
+        ) = best_move
+        if obj == "weighted":
+            accepted = delta > 0.0 and z_score >= z_threshold
+        else:
+            obj_improved = cand_obj > base_obj + 1e-12
+            min_wr_improved = (
+                cand_min_wr is not None
+                and base_min_wr is not None
+                and cand_min_wr > base_min_wr + 1e-12
+            )
+            accepted = obj_improved and (
+                (delta >= 0.0 and z_score >= 1.5)
+                or (min_wr_improved and min_pair_z >= 1.5)
+            )
         entry = {
             "step": step,
             "drop": drop_id,
@@ -581,11 +771,18 @@ def run_coordinate_polish(
             "z_score": z_score,
             "accepted": accepted,
             "base_wr": base_res.weighted_wr,
+            "objective": obj,
+            "base_obj": base_obj,
+            "cand_obj": cand_obj,
+            "base_min_wr": base_min_wr,
+            "cand_min_wr": cand_min_wr,
+            "min_matchup_z": min_pair_z,
         }
         log.append(entry)
         print(
             f"[polish] step {step + 1}/{max_steps}: -{drop_id} +{add_id} "
-            f"Δ={delta:+.4f} SE={se:.4f} z={z_score:.2f} accepted={accepted}",
+            f"Δ={delta:+.4f} SE={se:.4f} z={z_score:.2f} "
+            f"obj={base_obj:.4f}->{cand_obj:.4f} accepted={accepted}",
             flush=True,
         )
         if not accepted:

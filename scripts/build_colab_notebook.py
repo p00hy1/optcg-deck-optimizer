@@ -31,10 +31,11 @@ cells.append(
     nbf.v4.new_markdown_cell(
         """# OPCG AI Optimal Decklist Optimizer (Colab Pro / Pro+)
 
-找出任意標準賽制領航（預設驗證：**聖軍子 Saint Gunko `OP18-060`**）在主流 Meta 環境中的最高勝率 50 張構築：
+找出任意標準（Standard）或擴展（Extra）賽制領航（預設驗證：**聖軍子 Saint Gunko `OP18-060`**）在主流 Meta 環境中的最高勝率 50 張構築，亦支援**多領航動態 Meta 共演化**：
 
 - **底層引擎**：MIT 開源 [`daavoo/open-optcg`](https://github.com/daavoo/open-optcg)（原生多執行緒 Rust 規則引擎，支援動態 50 張自訂牌表）
-- **AI 駕駛**：`model-v74-ppo` 移植至 **PyTorch CUDA**（通過 100% 動作一致性驗證）＋ **兩階段 PPO/LoRA 共演化**
+- **AI 駕駛與進階搜尋**：`model-v74-ppo` 移植至 **PyTorch CUDA**（100% 動作一致性驗證）＋ **`hybrid_bandit`（UCB1 篩選 / MAP-Elites / 特性套牌突變）** ＋ **`minimax_blend` 目標** ＋ **兩階段 PPO/LoRA 共演化**
+- **離線互動報表**：自動產出零 CDN、可直接下載分享的 `dashboard.html`（單領航）或 `multi_leader_dashboard.html`（多領航排行榜 + 交叉對戰熱力圖）
 - **Google Drive 快取與斷點續跑**：首次編譯 Rust 後自動快取至 Drive，後續開機 30 秒內即可續跑！
 
 > 建議執行環境：Colab **L4** 或 **A100** GPU（`執行階段 → 變更執行階段類型 → GPU`）。"""
@@ -141,39 +142,57 @@ print("Engine & model cache verified:", CACHE_DIR)"""
 
 cells.append(
     nbf.v4.new_code_cell(
-        """#@title 4. 搜尋設定（修改領航、預設檔位、內戰權重與選配護欄）
+        """#@title 4. 搜尋設定（單/多領航、賽制、目標函數、搜尋模式與選配護欄）
 import json
 import os
 
+MODE = "single" #@param ["single", "multi"]
 LEADER_ID = "OP18-060" #@param {type:"string"}
+LEADERS = "OP18-060,OP18-021,OP13-004" #@param {type:"string"}
+DYNAMIC_META_ROUNDS = 1 #@param {type:"integer"}
+
 PRESET = "standard" #@param ["quick", "standard", "deep"]
+FORMAT = "standard" #@param ["standard", "extra"]
+OBJECTIVE = "weighted" #@param ["weighted", "minimax_blend"]
+MINIMAX_ALPHA = 0.25 #@param {type:"slider", min:0.0, max:1.0, step:0.05}
+SEARCH_MODE = "hybrid_bandit" #@param ["hybrid_bandit", "classic"]
+
 INCLUDE_MIRROR = True #@param {type:"boolean"}
 MIRROR_WEIGHT = 0.12 #@param {type:"slider", min:0.0, max:0.35, step:0.01}
 SEED = 42 #@param {type:"integer"}
 RUN_NAME = "op18_060_standard_v1" #@param {type:"string"}
 BATCH_SIZE = 256 #@param {type:"integer"}
 
-# Optional guardrails (leave empty for pure official Standard legality)
+# Optional guardrails (leave empty / 0 for default format legality)
 LOCKED_CARDS = "" #@param {type:"string"}
 BANNED_CARDS = "" #@param {type:"string"}
+ALLOWED_SETS = "" #@param {type:"string"}
+MAX_SET_NUMBER = 0 #@param {type:"integer"}
 MIN_2K_COUNTERS = 0 #@param {type:"integer"}
 MAX_NON_COUNTERS = 0 #@param {type:"integer"}
 
-# Optional custom Meta weights JSON (leave empty to use configs/meta_standard.yaml)
+# Optional custom Meta weights JSON (leave empty to auto-select meta_standard.yaml or meta_extra.yaml)
 CUSTOM_META_JSON = "" #@param {type:"string"}
 
 WORK_DIR = os.path.join(DRIVE_ROOT, "runs", RUN_NAME)
 os.makedirs(WORK_DIR, exist_ok=True)
 
-META_CONFIG_PATH = os.path.join(REPO_DIR, "configs", "meta_standard.yaml")
+DEFAULT_META_FILE = "meta_extra.yaml" if FORMAT == "extra" else "meta_standard.yaml"
+META_CONFIG_PATH = os.path.join(REPO_DIR, "configs", DEFAULT_META_FILE)
 if CUSTOM_META_JSON.strip():
     custom_meta = json.loads(CUSTOM_META_JSON)
-    META_CONFIG_PATH = os.path.join(WORK_DIR, "custom_meta.json")
+    META_CONFIG_PATH = os.path.join(WORK_DIR, "custom_meta.yaml")
     import yaml
     with open(META_CONFIG_PATH, "w", encoding="utf-8") as f:
         yaml.safe_dump(custom_meta, f, allow_unicode=True)
 
-print("Leader:", LEADER_ID, "| Preset:", PRESET, "| Mirror:", INCLUDE_MIRROR, f"({MIRROR_WEIGHT:.0%})")
+print(
+    f"Mode: {MODE} | Format: {FORMAT} | Search: {SEARCH_MODE} | Objective: {OBJECTIVE} (α={MINIMAX_ALPHA:.2f})"
+)
+print(
+    f"Target: {LEADER_ID if MODE == 'single' else LEADERS} | Preset: {PRESET} | Mirror: {INCLUDE_MIRROR} ({MIRROR_WEIGHT:.0%})"
+)
+print("Meta config:", META_CONFIG_PATH)
 print("Work dir (auto-checkpoints):", WORK_DIR)"""
     )
 )
@@ -181,19 +200,41 @@ print("Work dir (auto-checkpoints):", WORK_DIR)"""
 cells.append(
     nbf.v4.new_code_cell(
         """#@title 5. 啟動 / 自動斷點續跑 共演化構築搜尋
-import os
 import subprocess
 import sys
 
-cmd = [
-    sys.executable,
-    "-m",
-    "optcg_opt.cli",
-    "run",
-    "--leader",
-    LEADER_ID.strip().upper(),
+if MODE == "multi":
+    cmd = [
+        sys.executable,
+        "-m",
+        "optcg_opt.cli",
+        "run-multi",
+        "--leaders",
+        LEADERS.strip().upper(),
+        "--dynamic-meta-rounds",
+        str(max(1, int(DYNAMIC_META_ROUNDS))),
+    ]
+else:
+    cmd = [
+        sys.executable,
+        "-m",
+        "optcg_opt.cli",
+        "run",
+        "--leader",
+        LEADER_ID.strip().upper(),
+    ]
+
+cmd += [
     "--preset",
     PRESET,
+    "--format",
+    FORMAT,
+    "--objective",
+    OBJECTIVE,
+    "--minimax-alpha",
+    str(MINIMAX_ALPHA),
+    "--search-mode",
+    SEARCH_MODE,
     "--work-dir",
     WORK_DIR,
     "--artifacts-dir",
@@ -215,6 +256,10 @@ if LOCKED_CARDS.strip():
     cmd += ["--locked-cards", LOCKED_CARDS.strip()]
 if BANNED_CARDS.strip():
     cmd += ["--banned-cards", BANNED_CARDS.strip()]
+if ALLOWED_SETS.strip():
+    cmd += ["--allowed-sets", ALLOWED_SETS.strip()]
+if MAX_SET_NUMBER > 0:
+    cmd += ["--max-set-number", str(MAX_SET_NUMBER)]
 if MIN_2K_COUNTERS > 0:
     cmd += ["--min-2k-counters", str(MIN_2K_COUNTERS)]
 if MAX_NON_COUNTERS > 0:
@@ -227,49 +272,95 @@ subprocess.run(cmd, check=True)"""
 
 cells.append(
     nbf.v4.new_code_cell(
-        """#@title 6. 檢視最優構築、對局勝率表、單卡歸因、圖表與回放檔
+        """#@title 6. 檢視互動 HTML Dashboard、最優構築、統計表與下載連結
+import html
 import json
 import os
 import pandas as pd
-from IPython.display import Image, Markdown, display
+from IPython.display import HTML, Image, Markdown, display
 
-REPORTS_DIR = os.path.join(WORK_DIR, "reports")
-with open(os.path.join(REPORTS_DIR, "summary.json"), encoding="utf-8") as f:
-    summary = json.load(f)
+PREVIEW_INLINE_DASHBOARD = True #@param {type:"boolean"}
+DOWNLOAD_DASHBOARD = False #@param {type:"boolean"}
 
-val = summary["validation"]["champion"]
-print(f"=== {summary['leader_name']} ({summary['leader']}) — Champion {summary['champion_id']} ===")
-print(
-    f"Held-out Weighted Meta WR: {val['weighted_wr']*100:.2f}% "
-    f"(±{val['weighted_se']*100:.2f}% SE, 95% CI: [{val['ci95_low']*100:.2f}%, {val['ci95_high']*100:.2f}%], n={val['total_games']})"
-)
-vs_h = summary["validation"].get("vs_human_paired")
-if vs_h:
+if MODE == "multi":
+    dash_path = os.path.join(WORK_DIR, "multi_leader_dashboard.html")
+    summary_path = os.path.join(WORK_DIR, "multi_leader_summary.json")
+    with open(summary_path, encoding="utf-8") as f:
+        multi_summary = json.load(f)
+
+    display(Markdown("### 多領航排行榜"))
+    rows = [
+        {
+            "Leader": r["leader"],
+            "Name": r["leader_name"],
+            "Champion": r["champion_id"],
+            "Held-out WR": f"{r['heldout_wr']*100:.2f}%" if r.get("heldout_wr") is not None else "—",
+            "vs Human Δ": f"{r['vs_human_delta']*100:+.2f}%" if r.get("vs_human_delta") is not None else "—",
+            "Dashboard": r.get("dashboard_rel_path") or "—",
+        }
+        for r in multi_summary.get("leaders", [])
+    ]
+    display(pd.DataFrame(rows))
+    print("Multi-leader dashboard saved at:", dash_path)
+else:
+    REPORTS_DIR = os.path.join(WORK_DIR, "reports")
+    dash_path = os.path.join(REPORTS_DIR, "dashboard.html")
+    with open(os.path.join(REPORTS_DIR, "summary.json"), encoding="utf-8") as f:
+        summary = json.load(f)
+
+    val = summary["validation"]["champion"]
+    print(f"=== {summary['leader_name']} ({summary['leader']}) — Champion {summary['champion_id']} ===")
     print(
-        f"vs Human Baseline: paired Δ = {vs_h['delta_wr']*100:+.2f}% "
-        f"(±{vs_h['se']*100:.2f}% SE, z={vs_h['z_score']:.2f}, n_pairs={vs_h['n_pairs']})"
+        f"Held-out Weighted Meta WR: {val['weighted_wr']*100:.2f}% "
+        f"(±{val['weighted_se']*100:.2f}% SE, 95% CI: [{val['ci95_low']*100:.2f}%, {val['ci95_high']*100:.2f}%], n={val['total_games']})"
+    )
+    vs_h = summary["validation"].get("vs_human_paired")
+    if vs_h:
+        print(
+            f"vs Human Baseline: paired Δ = {vs_h['delta_wr']*100:+.2f}% "
+            f"(±{vs_h['se']*100:.2f}% SE, z={vs_h['z_score']:.2f}, n_pairs={vs_h['n_pairs']})"
+        )
+
+    print("\\n--- 可直接匯入模擬器的 50 張牌表 ---")
+    with open(os.path.join(REPORTS_DIR, "champion_deck.txt"), encoding="utf-8") as f:
+        print(f.read())
+
+    display(Markdown("### 對局勝率矩陣（拆分先攻 P1 / 後攻 P2）"))
+    display(pd.read_csv(os.path.join(REPORTS_DIR, "matchup_matrix.csv")))
+
+    display(Markdown("### 單卡效益歸因（移除 ΔWR / 起手 / 抽到 / 打出勝率）"))
+    display(pd.read_csv(os.path.join(REPORTS_DIR, "card_attribution.csv")))
+
+    display(Markdown("### 演化與差異視覺化圖表"))
+    for png in ("evolution_curve.png", "card_slot_heatmap.png", "human_vs_ai_diff.png"):
+        p = os.path.join(REPORTS_DIR, png)
+        if os.path.isfile(p):
+            display(Image(filename=p))
+
+    replays_dir = os.path.join(REPORTS_DIR, "replays")
+    print("\\n=== 代表性對局回放檔（可拖入 https://daavoo.github.io/open-optcg/#replay 重播）===")
+    for fn in sorted(os.listdir(replays_dir)):
+        print(" ", os.path.join(replays_dir, fn))
+    print("Interactive offline dashboard saved at:", dash_path)
+
+if os.path.isfile(dash_path) and PREVIEW_INLINE_DASHBOARD:
+    with open(dash_path, encoding="utf-8") as f:
+        dash_html = f.read()
+    escaped = html.escape(dash_html, quote=True)
+    display(Markdown("### 互動式離線報表預覽（零 CDN）"))
+    display(
+        HTML(
+            f'<iframe srcdoc="{escaped}" width="100%" height="780" '
+            'style="border:1px solid #334155;border-radius:10px;background:#0f172a;"></iframe>'
+        )
     )
 
-print("\\n--- 可直接匯入模擬器的 50 張牌表 ---")
-with open(os.path.join(REPORTS_DIR, "champion_deck.txt"), encoding="utf-8") as f:
-    print(f.read())
-
-display(Markdown("### 對局勝率矩陣（拆分先攻 P1 / 後攻 P2）"))
-display(pd.read_csv(os.path.join(REPORTS_DIR, "matchup_matrix.csv")))
-
-display(Markdown("### 單卡效益歸因（移除 ΔWR / 起手 / 抽到 / 打出勝率）"))
-display(pd.read_csv(os.path.join(REPORTS_DIR, "card_attribution.csv")))
-
-display(Markdown("### 演化與差異視覺化圖表"))
-for png in ("evolution_curve.png", "card_slot_heatmap.png", "human_vs_ai_diff.png"):
-    p = os.path.join(REPORTS_DIR, png)
-    if os.path.isfile(p):
-        display(Image(filename=p))
-
-replays_dir = os.path.join(REPORTS_DIR, "replays")
-print("\\n=== 代表性對局回放檔（可拖入 https://daavoo.github.io/open-optcg/#replay 重播）===")
-for fn in sorted(os.listdir(replays_dir)):
-    print(" ", os.path.join(replays_dir, fn))"""
+if os.path.isfile(dash_path) and DOWNLOAD_DASHBOARD:
+    try:
+        from google.colab import files
+        files.download(dash_path)
+    except ImportError:
+        print("Non-Colab environment; open the file directly from:", dash_path)"""
     )
 )
 

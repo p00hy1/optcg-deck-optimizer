@@ -94,7 +94,7 @@ def test_tiny_end_to_end_coevolution_op18_060_and_resume(tmp_path: Path):
     assert champ.leader == "OP18-060"
     assert validator.validate(champ) == []
 
-    # Verify all 5 deliverables exist and are non-empty
+    # Verify all deliverables exist and are non-empty (including interactive dashboard.html)
     for fname in (
         "champion_deck.txt",
         "matchup_matrix.csv",
@@ -104,9 +104,19 @@ def test_tiny_end_to_end_coevolution_op18_060_and_resume(tmp_path: Path):
         "human_vs_ai_diff.png",
         "summary.md",
         "summary.json",
+        "dashboard.html",
     ):
         p = reports / fname
         assert p.is_file() and p.stat().st_size > 0, f"Missing or empty report file: {p}"
+
+    assert summary["report_paths"]["dashboard_html"] == str(reports / "dashboard.html")
+    dash_html = (reports / "dashboard.html").read_text(encoding="utf-8")
+    assert "<!DOCTYPE html>" in dash_html
+    for forbidden_cdn in ("cdn.jsdelivr", "cdnjs.", "fonts.googleapis", "unpkg.com", "<script src="):
+        assert forbidden_cdn not in dash_html.lower()
+    assert summary["format_name"] == "standard"
+    assert summary["objective"] == "weighted"
+    assert summary["search_mode"] == "hybrid_bandit"
 
     # Verify replay JSONL format (v2 header + p1/p2CustomDeck + actions)
     replay_files = sorted((reports / "replays").glob("*.jsonl"))
@@ -125,3 +135,4 @@ def test_tiny_end_to_end_coevolution_op18_060_and_resume(tmp_path: Path):
     summary2 = orch2.run()
     assert summary2["champion_id"] == summary["champion_id"]
     assert summary2["heldout_wr"] == summary["heldout_wr"]
+    assert summary2["report_paths"]["dashboard_html"] == summary["report_paths"]["dashboard_html"]
