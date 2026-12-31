@@ -24,6 +24,10 @@ class MetaOpponent:
     weight: float
     cards: dict[str, int] | None = None
     is_mirror: bool = False
+    variant_decks: list[dict[str, int]] | None = None
+    variant_labels: list[str] | None = None
+    blind_variant_decks: list[dict[str, int]] | None = None
+    blind_variant_labels: list[str] | None = None
 
 
 @dataclass
@@ -36,11 +40,19 @@ class ConstraintsConfig:
     max_non_counters: int | None = None
     allowed_sets: list[str] = field(default_factory=list)
     max_set_number: int | None = None
+    max_unique_cards: int | None = None
+    min_copies_per_card: int | None = None
 
     def normalized(self) -> ConstraintsConfig:
         locked = {k.strip().upper(): int(v) for k, v in self.locked_cards.items() if int(v) > 0}
         banned = sorted({c.strip().upper() for c in self.banned_cards if c.strip()})
         allowed = sorted({s.strip().upper() for s in self.allowed_sets if s.strip()})
+        max_uniq = int(self.max_unique_cards) if self.max_unique_cards and int(self.max_unique_cards) > 0 else None
+        min_copies = (
+            int(self.min_copies_per_card)
+            if self.min_copies_per_card and int(self.min_copies_per_card) > 0
+            else None
+        )
         return ConstraintsConfig(
             locked_cards=locked,
             banned_cards=banned,
@@ -48,6 +60,8 @@ class ConstraintsConfig:
             max_non_counters=self.max_non_counters,
             allowed_sets=allowed,
             max_set_number=self.max_set_number,
+            max_unique_cards=max_uniq,
+            min_copies_per_card=min_copies,
         )
 
 
@@ -75,6 +89,11 @@ class PPOLoRAConfig:
     league_prob: float = 0.5
     top_decks_k: int = 5
     games_per_batch: int = 256
+    pfsp_alpha: float = 0.5
+    pfsp_power: float = 2.0
+    opponent_greedy_prob: float = 0.7
+    opponent_temperature: float = 0.4
+    early_stop_patience: int = 4
 
 
 @dataclass
@@ -121,11 +140,21 @@ class RunConfig:
     objective: str = "weighted"
     minimax_alpha: float = 0.25
     search_mode: str = "hybrid_bandit"
+    cvar_k: int = 3
+    consistency_penalty: float = 0.015
+    multi_variant_opponents: bool = True
+    train_variants_per_opp: int = 4
+    blind_variants_per_opp: int = 3
+    use_compile: bool = False
+    resume_from: Path | None = None
+    rerun_screening_on_deepen: bool = False
+    counter_adapt_top_k: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["work_dir"] = str(self.work_dir)
         d["artifacts_dir"] = str(self.artifacts_dir)
+        d["resume_from"] = str(self.resume_from) if self.resume_from is not None else None
         return d
 
     def save(self, path: Path) -> None:
@@ -157,11 +186,21 @@ class MultiLeaderConfig:
     device: str = "auto"
     constraints: ConstraintsConfig = field(default_factory=ConstraintsConfig)
     model_release: str = "model-v74-ppo"
+    cvar_k: int = 3
+    consistency_penalty: float = 0.015
+    multi_variant_opponents: bool = True
+    train_variants_per_opp: int = 4
+    blind_variants_per_opp: int = 3
+    use_compile: bool = False
+    resume_from: Path | None = None
+    rerun_screening_on_deepen: bool = False
+    counter_adapt_top_k: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["work_dir"] = str(self.work_dir)
         d["artifacts_dir"] = str(self.artifacts_dir)
+        d["resume_from"] = str(self.resume_from) if self.resume_from is not None else None
         return d
 
     def save(self, path: Path) -> None:
@@ -181,6 +220,24 @@ def load_preset(name_or_path: str, presets_path: Path = DEFAULT_PRESETS_PATH) ->
     return PresetConfig(name=name_or_path, ppo=PPOLoRAConfig(**ppo_data), **data)
 
 
+def _copy_variant_decks(raw: Any) -> list[dict[str, int]] | None:
+    if not raw or not isinstance(raw, list):
+        return None
+    out: list[dict[str, int]] = []
+    for entry in raw:
+        if isinstance(entry, dict) and entry:
+            cleaned = {str(k).upper(): int(v) for k, v in entry.items() if int(v) > 0}
+            if cleaned:
+                out.append(cleaned)
+    return out or None
+
+
+def _copy_variant_labels(raw: Any) -> list[str] | None:
+    if not raw or not isinstance(raw, list):
+        return None
+    return [str(x) for x in raw]
+
+
 def load_meta_opponents(meta_path: Path = DEFAULT_META_PATH) -> list[MetaOpponent]:
     raw = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
     entries = raw.get("opponents", [])
@@ -196,6 +253,10 @@ def load_meta_opponents(meta_path: Path = DEFAULT_META_PATH) -> list[MetaOpponen
                 weight=float(item["weight"]),
                 cards=dict(item["cards"]) if item.get("cards") else None,
                 is_mirror=bool(item.get("is_mirror", False)),
+                variant_decks=_copy_variant_decks(item.get("variant_decks")),
+                variant_labels=_copy_variant_labels(item.get("variant_labels")),
+                blind_variant_decks=_copy_variant_decks(item.get("blind_variant_decks")),
+                blind_variant_labels=_copy_variant_labels(item.get("blind_variant_labels")),
             )
         )
     if sum(o.weight for o in opps) <= 0:
@@ -213,8 +274,14 @@ def normalize_weights(opponents: list[MetaOpponent]) -> list[MetaOpponent]:
             name=o.name,
             leader=o.leader,
             weight=o.weight / total,
-            cards=o.cards,
+            cards=dict(o.cards) if o.cards is not None else None,
             is_mirror=o.is_mirror,
+            variant_decks=[dict(d) for d in o.variant_decks] if o.variant_decks else None,
+            variant_labels=list(o.variant_labels) if o.variant_labels else None,
+            blind_variant_decks=[dict(d) for d in o.blind_variant_decks]
+            if o.blind_variant_decks
+            else None,
+            blind_variant_labels=list(o.blind_variant_labels) if o.blind_variant_labels else None,
         )
         for o in opponents
     ]
@@ -241,8 +308,16 @@ def build_effective_meta(
                 name=o.name,
                 leader=o.leader,
                 weight=o.weight * (1.0 - mw),
-                cards=o.cards,
+                cards=dict(o.cards) if o.cards is not None else None,
                 is_mirror=False,
+                variant_decks=[dict(d) for d in o.variant_decks] if o.variant_decks else None,
+                variant_labels=list(o.variant_labels) if o.variant_labels else None,
+                blind_variant_decks=[dict(d) for d in o.blind_variant_decks]
+                if o.blind_variant_decks
+                else None,
+                blind_variant_labels=list(o.blind_variant_labels)
+                if o.blind_variant_labels
+                else None,
             )
             for o in ext_norm
         ]

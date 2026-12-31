@@ -431,6 +431,27 @@ class DeckValidator:
                 errors.append(
                     f"Deck has {count_non_counter} non-counter cards (> max_non_counters={self.constraints.max_non_counters})."
                 )
+            if (
+                self.constraints.max_unique_cards is not None
+                and len(deck.cards) > self.constraints.max_unique_cards
+            ):
+                errors.append(
+                    f"Deck has {len(deck.cards)} unique cards (> max_unique_cards={self.constraints.max_unique_cards})."
+                )
+            if (
+                self.constraints.min_copies_per_card is not None
+                and self.constraints.min_copies_per_card > 1
+            ):
+                min_c = self.constraints.min_copies_per_card
+                for cid, qty in sorted(deck.cards.items()):
+                    if cid in self.constraints.locked_cards:
+                        continue
+                    info = self.catalog.get_card(cid)
+                    eff_min = min(min_c, info.copy_limit if info is not None else min_c)
+                    if qty < eff_min:
+                        errors.append(
+                            f"{cid} has {qty} copies (< min_copies_per_card={eff_min})."
+                        )
         return errors
 
     def _can_add_card(self, leader_id: str, counts: dict[str, int], card_id: str) -> bool:
@@ -461,6 +482,20 @@ class DeckValidator:
         pool_cards = pool if pool is not None else self.legal_pool(leader_id)
         pool_ids = {c.card_number for c in pool_cards}
         partners = self.banned_partner_map()
+        max_uniq = self.constraints.max_unique_cards
+        min_c = (
+            self.constraints.min_copies_per_card
+            if self.constraints.min_copies_per_card and self.constraints.min_copies_per_card > 1
+            else None
+        )
+
+        def _eff_min(cn: str) -> int:
+            if min_c is None:
+                return 1
+            return min(min_c, self.catalog.cards[cn].copy_limit)
+
+        def _locked_floor(cn: str) -> int:
+            return self.constraints.locked_cards.get(cn, 0)
 
         counts: dict[str, int] = {}
         # 1. Start with locked cards
@@ -476,14 +511,37 @@ class DeckValidator:
                 continue
             blocked = partners.get(cn, set())
             if leader_id in blocked or any(counts.get(p, 0) > 0 for p in blocked):
-                # Locked card wins over candidate card
-                if any(p in self.constraints.locked_cards for p in blocked) or leader_id in blocked:
-                    continue
-                # Otherwise randomly keep one or prefer existing
                 continue
             info = self.catalog.cards[cn]
             base = counts.get(cn, 0)
             counts[cn] = min(max(base, qty), info.copy_limit)
+
+        # 2b. Apply max_unique_cards upfront by dropping lowest-count unlocked cards
+        if max_uniq is not None and len(counts) > max_uniq:
+            droppable = sorted(
+                (cn for cn in counts if cn not in self.constraints.locked_cards),
+                key=lambda cn: (
+                    counts[cn],
+                    float(card_weights.get(cn, 0.5)) if card_weights else rng.random(),
+                    cn,
+                ),
+            )
+            for cn in droppable:
+                if len(counts) <= max_uniq:
+                    break
+                counts.pop(cn, None)
+
+        # 2c. Promote or drop unlocked cards below min_copies_per_card
+        if min_c is not None:
+            for cn in list(counts.keys()):
+                if cn in self.constraints.locked_cards:
+                    continue
+                em = _eff_min(cn)
+                if 0 < counts[cn] < em:
+                    if sum(counts.values()) + (em - counts[cn]) <= DECK_SIZE or rng.random() < 0.5:
+                        counts[cn] = em
+                    else:
+                        del counts[cn]
 
         # 3. Ensure optional min_2k_counters / max_non_counters feasibility before final fill
         def _count_2k() -> int:
@@ -498,35 +556,66 @@ class DeckValidator:
             ws = [max(0.05, float(card_weights.get(c.card_number, 0.5))) for c in candidates]
             return rng.choices(candidates, weights=ws, k=1)[0]
 
+        def _pick_trim_candidate(cands: list[str]) -> str:
+            if card_weights:
+                inv_ws = [1.0 / max(0.05, float(card_weights.get(cn, 0.5))) for cn in cands]
+                return rng.choices(cands, weights=inv_ws, k=1)[0]
+            return rng.choice(cands)
+
         # Trim non-counters if exceeding max_non_counters
         if self.constraints.max_non_counters is not None:
             while _count_non_ctr() > self.constraints.max_non_counters:
-                reducible = [
+                above_min = [
                     cn
                     for cn, q in counts.items()
                     if self.catalog.cards[cn].is_non_counter
-                    and q > self.constraints.locked_cards.get(cn, 0)
+                    and q > max(_locked_floor(cn), _eff_min(cn))
                 ]
-                if not reducible:
-                    break
-                pick = rng.choice(reducible)
-                counts[pick] -= 1
-                if counts[pick] <= 0:
+                droppable_full = [
+                    cn
+                    for cn, q in counts.items()
+                    if self.catalog.cards[cn].is_non_counter
+                    and cn not in self.constraints.locked_cards
+                    and q <= _eff_min(cn)
+                ]
+                reducible = [
+                    cn
+                    for cn, q in counts.items()
+                    if self.catalog.cards[cn].is_non_counter and q > _locked_floor(cn)
+                ]
+                if min_c is not None and above_min:
+                    pick = rng.choice(above_min)
+                    counts[pick] -= 1
+                elif min_c is not None and droppable_full:
+                    pick = rng.choice(droppable_full)
                     del counts[pick]
+                elif reducible:
+                    pick = rng.choice(reducible)
+                    counts[pick] -= 1
+                    if counts[pick] <= 0:
+                        del counts[pick]
+                else:
+                    break
 
-        # Trim down if total > 50
+        # Trim down if total > 50 (respecting min_copies_per_card whenever possible)
         while sum(counts.values()) > DECK_SIZE:
-            reducible = [
-                cn for cn, q in counts.items() if q > self.constraints.locked_cards.get(cn, 0)
-            ]
+            reducible = [cn for cn, q in counts.items() if q > _locked_floor(cn)]
             if not reducible:
                 raise ValueError(f"Locked cards exceed {DECK_SIZE} cards for {leader_id}")
-            if card_weights:
-                # Prefer dropping weaker cards when trimming
-                inv_ws = [1.0 / max(0.05, float(card_weights.get(cn, 0.5))) for cn in reducible]
-                pick = rng.choices(reducible, weights=inv_ws, k=1)[0]
-            else:
-                pick = rng.choice(reducible)
+            if min_c is not None:
+                above_min = [cn for cn in reducible if counts[cn] > max(_locked_floor(cn), _eff_min(cn))]
+                if above_min:
+                    pick = _pick_trim_candidate(above_min)
+                    counts[pick] -= 1
+                    continue
+                droppable_unlocked = [
+                    cn for cn in reducible if cn not in self.constraints.locked_cards
+                ]
+                if droppable_unlocked:
+                    pick = _pick_trim_candidate(droppable_unlocked)
+                    del counts[pick]
+                    continue
+            pick = _pick_trim_candidate(reducible)
             counts[pick] -= 1
             if counts[pick] <= 0:
                 del counts[pick]
@@ -535,15 +624,20 @@ class DeckValidator:
         if self.constraints.min_2k_counters is not None:
             pool_2k = [c for c in pool_cards if c.is_2k_counter]
             while _count_2k() < self.constraints.min_2k_counters:
-                avail_2k = [c for c in pool_2k if self._can_add_card(leader_id, counts, c.card_number)]
+                allow_new = max_uniq is None or len(counts) < max_uniq
+                avail_2k = [
+                    c
+                    for c in pool_2k
+                    if self._can_add_card(leader_id, counts, c.card_number)
+                    and (allow_new or c.card_number in counts)
+                ]
                 if not avail_2k:
                     break
                 if sum(counts.values()) >= DECK_SIZE:
                     reducible = [
                         cn
                         for cn, q in counts.items()
-                        if not self.catalog.cards[cn].is_2k_counter
-                        and q > self.constraints.locked_cards.get(cn, 0)
+                        if not self.catalog.cards[cn].is_2k_counter and q > _locked_floor(cn)
                     ]
                     if not reducible:
                         break
@@ -554,33 +648,72 @@ class DeckValidator:
                 add_c = _pick_weighted(avail_2k)
                 counts[add_c.card_number] = counts.get(add_c.card_number, 0) + 1
 
-        # Fill up to exact 50 cards
+        # Re-normalize min_copies_per_card after swaps if any unlocked card dipped below eff_min
+        def _normalize_min_copies() -> None:
+            if min_c is None:
+                return
+            for cn in list(counts.keys()):
+                if cn in self.constraints.locked_cards:
+                    continue
+                em = _eff_min(cn)
+                if 0 < counts[cn] < em:
+                    del counts[cn]
+
+        _normalize_min_copies()
+
+        # Fill up to exact 50 cards honoring max_unique_cards & min_copies_per_card
         attempts = 0
         while sum(counts.values()) < DECK_SIZE:
             attempts += 1
             if attempts > 5000:
                 raise RuntimeError(f"Failed to fill legal 50-card deck for {leader_id}")
+            rem = DECK_SIZE - sum(counts.values())
             allow_non_ctr = (
                 self.constraints.max_non_counters is None
                 or _count_non_ctr() < self.constraints.max_non_counters
             )
-            avail = [
+            allow_new = max_uniq is None or len(counts) < max_uniq
+            existing_avail = [
                 c
                 for c in pool_cards
-                if self._can_add_card(leader_id, counts, c.card_number)
+                if c.card_number in counts
+                and self._can_add_card(leader_id, counts, c.card_number)
                 and (allow_non_ctr or not c.is_non_counter)
             ]
+            new_avail = (
+                [
+                    c
+                    for c in pool_cards
+                    if c.card_number not in counts
+                    and self._can_add_card(leader_id, counts, c.card_number)
+                    and (allow_non_ctr or not c.is_non_counter)
+                    and (min_c is None or rem >= _eff_min(c.card_number))
+                ]
+                if allow_new
+                else []
+            )
+            avail = existing_avail + new_avail
             if not avail:
+                if min_c is not None:
+                    # Break a small deadlock by dropping one unlocked card (if any) and retrying
+                    unlocked = [cn for cn in counts if cn not in self.constraints.locked_cards]
+                    if unlocked:
+                        drop = rng.choice(unlocked)
+                        del counts[drop]
+                        continue
                 raise RuntimeError(f"No legal cards left to fill deck for {leader_id}")
             pick = _pick_weighted(avail)
-            room = min(
-                DECK_SIZE - sum(counts.values()),
-                pick.copy_limit - counts.get(pick.card_number, 0),
-            )
-            # Bias adding 1-4 copies together for realistic playset variance without capping >4 cards artificially
+            cur = counts.get(pick.card_number, 0)
+            room = min(rem, pick.copy_limit - cur)
+            min_chunk = _eff_min(pick.card_number) if cur == 0 else 1
             max_chunk = min(room, 4)
-            add_n = rng.randint(1, max_chunk)
-            counts[pick.card_number] = counts.get(pick.card_number, 0) + add_n
+            if min_chunk > room:
+                continue
+            if max_chunk < min_chunk:
+                add_n = min_chunk
+            else:
+                add_n = rng.randint(min_chunk, max_chunk)
+            counts[pick.card_number] = cur + add_n
 
         deck = Deck(leader=leader_id, cards=counts)
         errs = self.validate(deck)
@@ -598,10 +731,18 @@ class DeckValidator:
     ) -> Deck:
         """Sample a diverse, strictly legal 50-card deck."""
         pool_cards = pool if pool is not None else self.legal_pool(leader_id)
+        max_uniq = self.constraints.max_unique_cards
+        min_c = (
+            self.constraints.min_copies_per_card
+            if self.constraints.min_copies_per_card and self.constraints.min_copies_per_card > 1
+            else None
+        )
         raw: dict[str, int] = {}
         # Optionally bias card concentration so decks span both tight playsets and toolboxes
         if prefer_playsets:
             n_slots = rng.randint(12, 18)
+            if max_uniq is not None:
+                n_slots = min(n_slots, max_uniq)
             shuffled = list(pool_cards)
             if card_weights:
                 ws = [max(0.05, float(card_weights.get(c.card_number, 0.5))) for c in shuffled]
@@ -618,7 +759,9 @@ class DeckValidator:
                 rng.shuffle(shuffled)
                 chosen = shuffled[:n_slots]
             for c in chosen:
-                qty = rng.randint(1, min(c.copy_limit, 4))
+                lo = min(min_c, c.copy_limit) if min_c is not None else 1
+                hi = max(lo, min(c.copy_limit, 4))
+                qty = rng.randint(lo, hi)
                 # Occasionally allow >4 copies when card.copy_limit > 4
                 if c.copy_limit > 4 and rng.random() < 0.25:
                     qty = rng.randint(5, min(c.copy_limit, 12))

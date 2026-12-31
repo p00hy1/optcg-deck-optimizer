@@ -26,6 +26,14 @@
     liveReplayKey: "",
     selectedLiveReplay: "",
     lastAutoReplay: "",
+    resumeFromRun: "",
+    attrRoleFilter: "all",
+    variantsCache: {},
+    openVariantLeaders: new Set(),
+    customOppSeq: 1,
+    upstreamStatus: null,
+    upstreamPollTimer: null,
+    runsList: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -228,15 +236,91 @@
   function resetMetaForFormat() {
     const fmt = $("select-format").value;
     const raw = state.boot?.meta?.[fmt] || [];
-    state.metaWeights = raw.map((o) => ({
-      id: o.id,
-      name: o.name || o.id,
-      leader: o.leader,
-      weight: Number(o.weight || 0.1),
-    }));
+    state.metaWeights = raw.map((o) => {
+      const l = leaderObj(o.leader);
+      return {
+        id: o.id,
+        name: o.name || o.id,
+        leader: o.leader,
+        weight: Number(o.weight || 0.1),
+        hasSpecialist: o.hasSpecialist !== undefined ? Boolean(o.hasSpecialist) : Boolean(l?.hasAdapter),
+      };
+    });
+    state.openVariantLeaders.clear();
     renderMetaSliders();
     populateAddMetaSelect();
     updateCliPreview();
+  }
+
+  function renderVariantCards(title, variants) {
+    const col = el("div", { class: "variant-col" });
+    col.appendChild(el("div", { class: "variant-col-title" }, `${title} (${variants.length})`));
+    if (!variants.length) {
+      col.appendChild(el("p", { class: "muted" }, "無變體資料"));
+      return col;
+    }
+    variants.forEach((v) => {
+      const card = el("div", { class: "variant-card" });
+      const top = el("div", { class: "variant-card-top" });
+      top.append(
+        el("span", { class: "mono" }, v.id || v.label || "?"),
+        el("span", { class: "muted mono" }, `${v.card_count || 0} 張`),
+      );
+      const topCards = Object.entries(v.cards || {})
+        .sort((a, b) => Number(b[1]) - Number(a[1]) || a[0].localeCompare(b[0]))
+        .slice(0, 4)
+        .map(([cid, qty]) => `${qty}×${cid}`)
+        .join(" · ");
+      card.append(top, el("div", { class: "variant-card-preview mono" }, topCards || "—"));
+      col.appendChild(card);
+    });
+    return col;
+  }
+
+  function renderVariantDrawerContent(drawer, data) {
+    clear(drawer);
+    const head = el("div", { class: "variant-drawer-head" });
+    head.appendChild(el("span", {}, `共 ${data.total_lists || 0} 份上位表`));
+    head.appendChild(
+      el(
+        "span",
+        { class: data.blind_is_disjoint ? "chip xs ok" : "chip xs warn" },
+        data.blind_is_disjoint ? "訓練 / 盲測分離" : "樣本不足未分離",
+      ),
+    );
+    drawer.appendChild(head);
+    const grid = el("div", { class: "variant-col-grid" });
+    grid.append(
+      renderVariantCards("訓練變體", data.train_variants || []),
+      renderVariantCards("未見盲測變體", data.blind_variants || []),
+    );
+    drawer.appendChild(grid);
+  }
+
+  async function toggleVariantDrawer(leaderId, drawer) {
+    const key = `${$("select-format").value}|${leaderId}`;
+    if (state.openVariantLeaders.has(leaderId)) {
+      state.openVariantLeaders.delete(leaderId);
+      drawer.classList.add("hidden");
+      return;
+    }
+    state.openVariantLeaders.add(leaderId);
+    drawer.classList.remove("hidden");
+    if (state.variantsCache[key]) {
+      renderVariantDrawerContent(drawer, state.variantsCache[key]);
+      return;
+    }
+    clear(drawer);
+    drawer.appendChild(el("p", { class: "muted" }, "載入變體清單中…"));
+    try {
+      const qs = new URLSearchParams({ leader: leaderId, format: $("select-format").value });
+      const data = await apiJson(`/api/opponents/variants?${qs.toString()}`);
+      state.variantsCache[key] = data;
+      renderVariantDrawerContent(drawer, data);
+    } catch (err) {
+      clear(drawer);
+      drawer.appendChild(el("p", { class: "muted" }, `載入失敗：${err.message}`));
+    }
   }
 
   function renderMetaSliders() {
@@ -249,16 +333,26 @@
     const scale = 1 - mirrorW;
     state.metaWeights.forEach((o, idx) => {
       const selfDedupe = hasNonSelf && isSelfMetaEntry(o);
+      const wrap = el("div", { class: "meta-row-wrap" });
       const row = el("div", { class: selfDedupe ? "meta-row is-self" : "meta-row" });
       const l = leaderObj(o.leader);
       const nameDiv = el("div", { class: "meta-name", title: `${o.id} ${o.name}` });
       if (l) nameDiv.appendChild(colorPips(l.colors));
       nameDiv.appendChild(document.createTextNode(o.name));
+      const isSpec = o.hasSpecialist !== undefined ? Boolean(o.hasSpecialist) : Boolean(l?.hasAdapter);
+      const specChip = el("span", { class: isSpec ? "chip xs ok" : "chip xs warn" }, isSpec ? "專精 v74" : "通用 AI");
       const sliderAttrs = { type: "range", min: "0", max: "0.40", step: "0.01", value: String(o.weight) };
       if (selfDedupe) sliderAttrs.disabled = "disabled";
       const slider = el("input", sliderAttrs);
       const pctText = selfDedupe ? "內戰" : `${((o.weight / total) * scale * 100).toFixed(1)}%`;
-      const pct = el("span", { class: "mono", style: "text-align:right" }, pctText);
+      const pct = el("span", { class: "mono meta-pct", style: "text-align:right" }, pctText);
+      const drawer = el("div", { class: state.openVariantLeaders.has(o.leader) ? "variant-drawer" : "variant-drawer hidden" });
+      const varBtn = el("button", { type: "button", class: "btn-xs", title: "檢視訓練與盲測變體" }, "變體");
+      varBtn.addEventListener("click", () => toggleVariantDrawer(o.leader, drawer));
+      if (state.openVariantLeaders.has(o.leader)) {
+        const key = `${$("select-format").value}|${o.leader}`;
+        if (state.variantsCache[key]) renderVariantDrawerContent(drawer, state.variantsCache[key]);
+      }
       slider.addEventListener("input", () => {
         state.metaWeights[idx].weight = Number(slider.value);
         updateMetaPcts();
@@ -275,8 +369,9 @@
         populateAddMetaSelect();
         updateCliPreview();
       });
-      row.append(nameDiv, slider, pct, rmBtn);
-      box.appendChild(row);
+      row.append(nameDiv, specChip, slider, pct, varBtn, rmBtn);
+      wrap.append(row, drawer);
+      box.appendChild(wrap);
     });
   }
 
@@ -285,7 +380,7 @@
     const total = externalMetaTotal();
     const mirrorW = $("chk-mirror").checked ? Number($("input-mirror-weight").value) : 0;
     const scale = 1 - mirrorW;
-    const spans = $("meta-sliders").querySelectorAll(".meta-row > span.mono");
+    const spans = $("meta-sliders").querySelectorAll(".meta-pct");
     state.metaWeights.forEach((o, i) => {
       if (!spans[i]) return;
       spans[i].textContent = (hasNonSelf && isSelfMetaEntry(o))
@@ -294,9 +389,102 @@
     });
   }
 
+  async function parseAndAddCustomOpponent() {
+    const text = $("custom-opp-textarea").value.trim();
+    const statusEl = $("custom-opp-status");
+    const customName = $("custom-opp-name").value.trim();
+    const weight = Math.max(0.01, Math.min(0.5, Number($("custom-opp-weight").value || 0.08)));
+    if (!text) {
+      statusEl.textContent = "請先貼上牌表文字。";
+      return;
+    }
+    statusEl.textContent = "驗證牌表中…";
+    try {
+      const res = await apiJson("/api/opponents/parse-deck", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, format: $("select-format").value }),
+      });
+      if (!res.valid) {
+        statusEl.textContent = `牌表不合法：${(res.errors || []).slice(0, 3).join(" · ")}`;
+        return;
+      }
+      const seq = state.customOppSeq;
+      state.customOppSeq += 1;
+      const oppName = customName || `${res.leader_name || res.leader} (自訂 #${seq})`;
+      state.metaWeights.push({
+        id: `custom-${res.leader.toLowerCase()}-${seq}`,
+        name: oppName,
+        leader: res.leader,
+        weight,
+        cards: res.cards,
+        hasSpecialist: Boolean(res.has_specialist),
+        isCustom: true,
+      });
+      $("custom-opp-textarea").value = "";
+      $("custom-opp-name").value = "";
+      statusEl.textContent = `已驗證加入：${oppName} (${res.total_cards} 張 · ${res.has_specialist ? "專精 v74" : "通用 AI"})`;
+      renderMetaSliders();
+      updateCliPreview();
+      toast(`已加入自訂對手 ${oppName}`);
+    } catch (err) {
+      statusEl.textContent = `解析失敗：${err.message}`;
+    }
+  }
+
+  function updateAlphaFieldLabel() {
+    const obj = $("select-objective").value;
+    const lbl = $("label-alpha-title");
+    if (obj === "robust_core") {
+      lbl.textContent = "CVaR 尾端權重 α：";
+      $("alpha-field").style.opacity = "1";
+    } else if (obj === "minimax_blend") {
+      lbl.textContent = "Minimax 權重 α：";
+      $("alpha-field").style.opacity = "1";
+    } else {
+      lbl.textContent = "尾端權重 α（加權模式未使用）：";
+      $("alpha-field").style.opacity = "0.5";
+    }
+  }
+
+  function setDeepenMode(runName, leader = null, formatName = null) {
+    state.resumeFromRun = runName || "";
+    const banner = $("deepen-banner");
+    if (!state.resumeFromRun) {
+      banner.classList.add("hidden");
+      $("deepen-run-label").textContent = "";
+      $("chk-rerun-screening").checked = false;
+      updateCliPreview();
+      return;
+    }
+    banner.classList.remove("hidden");
+    $("deepen-run-label").textContent = state.resumeFromRun;
+    if (formatName && (formatName === "standard" || formatName === "extra")) {
+      $("select-format").value = formatName;
+      populateLeaderSelects($("leader-search").value, "leader-select");
+      populateLeaderSelects($("multi-leader-search").value, "multi-leader-select");
+      resetMetaForFormat();
+    }
+    if (leader) {
+      state.mode = "single";
+      document.querySelectorAll(".seg-btn[data-mode]").forEach((x) => x.classList.toggle("active", x.dataset.mode === "single"));
+      $("single-leader-box").classList.remove("hidden");
+      $("multi-leader-box").classList.add("hidden");
+      state.selectedLeader = leader;
+      const sel = $("leader-select");
+      if (Array.from(sel.options).some((opt) => opt.value === leader)) sel.value = leader;
+      state.poolLeader = null;
+      renderLeaderMeta();
+      renderMetaSliders();
+    }
+    updateCliPreview();
+  }
+
   function buildRunPayload() {
     const locked = {};
     Object.entries(state.lockedCards).forEach(([k, v]) => { if (v > 0) locked[k] = v; });
+    const banOneOfs = Boolean($("chk-ban-one-ofs")?.checked);
+    const maxUnique = Number($("input-max-unique")?.value || 0) || null;
     return {
       mode: state.mode,
       leader: state.selectedLeader,
@@ -309,10 +497,25 @@
       minimax_alpha: Number($("input-alpha").value),
       include_mirror: $("chk-mirror").checked,
       mirror_weight: Number($("input-mirror-weight").value),
+      multi_variant_opponents: Boolean($("chk-multi-variant")?.checked),
+      use_compile: Boolean($("chk-use-compile")?.checked),
+      counter_adapt_top_k: $("chk-counter-adapt")?.checked ? 3 : 0,
+      resume_from_run: state.resumeFromRun || "",
+      rerun_screening: Boolean(state.resumeFromRun && $("chk-rerun-screening")?.checked),
       run_name: $("input-run-name").value.trim(),
       seed: Number($("input-seed").value || 42),
       batch_size: Number($("input-batch-size").value || 512),
-      custom_meta_opponents: state.metaWeights.filter((o) => o.weight > 0),
+      custom_meta_opponents: state.metaWeights
+        .filter((o) => o.weight > 0)
+        .map((o) => {
+          const item = { id: o.id, name: o.name, leader: o.leader, weight: o.weight };
+          if (o.cards && Object.keys(o.cards).length) item.cards = o.cards;
+          if (o.variant_decks) item.variant_decks = o.variant_decks;
+          if (o.variant_labels) item.variant_labels = o.variant_labels;
+          if (o.blind_variant_decks) item.blind_variant_decks = o.blind_variant_decks;
+          if (o.blind_variant_labels) item.blind_variant_labels = o.blind_variant_labels;
+          return item;
+        }),
       constraints: {
         locked_cards: locked,
         banned_cards: Array.from(state.bannedCards).sort(),
@@ -320,6 +523,8 @@
         max_set_number: Number($("input-max-set").value || 0) || null,
         min_2k_counters: Number($("input-min-2k").value || 0) || null,
         max_non_counters: Number($("input-max-nonctr").value || 0) || null,
+        max_unique_cards: maxUnique,
+        min_copies_per_card: banOneOfs ? 2 : null,
       },
     };
   }
@@ -333,9 +538,18 @@
       parts.push("--leader", p.leader);
     }
     parts.push("--preset", p.preset, "--format", p.format_name, "--search-mode", p.search_mode, "--objective", p.objective);
-    if (p.objective === "minimax_blend") parts.push("--minimax-alpha", String(p.minimax_alpha));
+    if (p.objective === "minimax_blend" || p.objective === "robust_core") {
+      parts.push("--minimax-alpha", String(p.minimax_alpha));
+    }
     if (!p.include_mirror) parts.push("--no-mirror");
     else parts.push("--mirror-weight", String(p.mirror_weight));
+    if (p.multi_variant_opponents === false) parts.push("--no-multi-variant");
+    if (p.use_compile) parts.push("--use-compile");
+    if (p.counter_adapt_top_k > 0) parts.push("--counter-adapt-top-k", String(p.counter_adapt_top_k));
+    if (p.resume_from_run) {
+      parts.push("--resume-from", `${state.boot?.runsDir || "runs"}/${p.resume_from_run}`);
+      if (p.rerun_screening) parts.push("--rerun-screening");
+    }
     parts.push("--seed", String(p.seed), "--batch-size", String(p.batch_size));
     parts.push("--artifacts-dir", state.boot?.artifactsDir || ".cache/artifacts");
     const previewName = p.run_name || `${p.mode === "multi" ? "multi" : (p.leader || "run").toLowerCase().replace(/-/g, "_")}_${p.preset}_<timestamp>`;
@@ -348,14 +562,128 @@
     if (c.max_set_number) parts.push("--max-set-number", String(c.max_set_number));
     if (c.min_2k_counters) parts.push("--min-2k-counters", String(c.min_2k_counters));
     if (c.max_non_counters) parts.push("--max-non-counters", String(c.max_non_counters));
+    if (c.max_unique_cards) parts.push("--max-unique-cards", String(c.max_unique_cards));
+    if (c.min_copies_per_card && c.min_copies_per_card > 1) parts.push("--min-copies-per-card", String(c.min_copies_per_card));
     $("cli-preview").textContent = parts.join(" \\\n  ");
 
+    const notes = [];
     const nLock = Object.keys(c.locked_cards).length;
     const nBan = c.banned_cards.length;
-    $("constraint-summary").textContent = (nLock || nBan)
-      ? `已同步：必放 ${nLock} 張 / 排除 ${nBan} 張`
+    if (nLock || nBan) notes.push(`必放 ${nLock} / 排除 ${nBan}`);
+    if (c.max_unique_cards) notes.push(`卡種≤${c.max_unique_cards}`);
+    if (c.min_copies_per_card && c.min_copies_per_card > 1) notes.push("禁 1 張散卡");
+    if (p.resume_from_run) notes.push(`接力：${p.resume_from_run}`);
+    $("constraint-summary").textContent = notes.length
+      ? `已同步：${notes.join(" · ")}`
       : "目前無額外鎖卡 / 黑名單";
     renderConstraintChips();
+  }
+
+  // Upstream update checker & safe sync
+  function shortSha(sha) {
+    return sha ? String(sha).slice(0, 7) : "unknown";
+  }
+
+  function renderLocalUpstreamBadge(info) {
+    const badge = $("upstream-badge");
+    if (!badge) return;
+    if (!info || (!info.current_sha && !info.current_model_release)) {
+      badge.classList.add("hidden");
+      return;
+    }
+    const rel = info.current_model_release ? String(info.current_model_release).replace("model-", "").replace("-ppo", "") : "—";
+    badge.textContent = `${rel} · ${shortSha(info.current_sha)}`;
+    badge.className = "chip mono";
+    $("upstream-local-info").textContent = `${info.current_model_release || "—"} @ ${shortSha(info.current_sha)}`;
+  }
+
+  async function checkUpstreamUpdates() {
+    const panel = $("upstream-panel");
+    const msgEl = $("upstream-message");
+    const syncBtn = $("btn-upstream-sync");
+    const badge = $("upstream-badge");
+    panel.classList.remove("hidden");
+    msgEl.textContent = "正在向 GitHub 查詢 daavoo/open-optcg 最新版本…";
+    syncBtn.disabled = true;
+    try {
+      const data = await apiJson("/api/upstream/status");
+      state.upstreamStatus = data;
+      $("upstream-local-info").textContent = `${data.current_model_release || "—"} @ ${shortSha(data.current_sha)}`;
+      if (!data.ok) {
+        msgEl.textContent = `查詢失敗：${data.error || "無法連線 GitHub API"}`;
+        badge.className = "chip warn mono";
+        badge.textContent = "檢查失敗";
+        $("upstream-remote-info").textContent = "—";
+        return;
+      }
+      $("upstream-remote-info").textContent = `${data.latest_model_release || "—"} @ ${shortSha(data.latest_sha)}`;
+      const hasUpdate = Boolean(data.has_engine_update || data.has_model_update);
+      if (hasUpdate) {
+        const behind = data.commits_behind !== null && data.commits_behind !== undefined
+          ? `落後 ${data.commits_behind} 個 commit`
+          : "偵測到新版本";
+        const modelHint = data.has_model_update ? ` · 新模型 ${data.latest_model_release}` : "";
+        msgEl.textContent = `有可用更新：${behind}${modelHint}${data.latest_commit_message ? ` — ${data.latest_commit_message}` : ""}`;
+        badge.className = "chip warn mono";
+        badge.textContent = "有上游更新";
+        syncBtn.disabled = false;
+      } else {
+        msgEl.textContent = "目前本地引擎與模型已是最新版本。";
+        badge.className = "chip ok mono";
+        badge.textContent = "已最新";
+        syncBtn.disabled = true;
+      }
+    } catch (err) {
+      msgEl.textContent = `查詢失敗：${err.message}`;
+    }
+  }
+
+  async function pollUpstreamSyncStatus() {
+    clearTimeout(state.upstreamPollTimer);
+    try {
+      const st = await apiJson("/api/upstream/sync-status");
+      const line = $("upstream-sync-status-line");
+      const syncBtn = $("btn-upstream-sync");
+      if (st.status === "running") {
+        line.textContent = "安全同步進行中（隔離試套 Patch 與建置暫存）…";
+        syncBtn.disabled = true;
+        state.upstreamPollTimer = setTimeout(pollUpstreamSyncStatus, 1500);
+      } else if (st.status === "succeeded") {
+        const res = st.result || {};
+        line.textContent = `同步完成：已更新至 ${res.target_model_release || "—"} @ ${shortSha(res.target_sha)}（請重啟 UI 載入新模型）`;
+        syncBtn.disabled = true;
+        $("upstream-badge").className = "chip ok mono";
+        $("upstream-badge").textContent = "已同步";
+        toast("上游安全同步完成");
+      } else if (st.status === "failed") {
+        const rolled = st.result?.rolled_back ? "（既有快取未受影響）" : "";
+        line.textContent = `同步失敗：${st.error || "未知錯誤"} ${rolled}`;
+        syncBtn.disabled = false;
+      }
+    } catch {
+      state.upstreamPollTimer = setTimeout(pollUpstreamSyncStatus, 2500);
+    }
+  }
+
+  async function startUpstreamSync() {
+    const syncBtn = $("btn-upstream-sync");
+    const line = $("upstream-sync-status-line");
+    syncBtn.disabled = true;
+    line.textContent = "正在啟動安全同步…";
+    try {
+      const body = {};
+      if (state.upstreamStatus?.latest_sha) body.target_sha = state.upstreamStatus.latest_sha;
+      if (state.upstreamStatus?.latest_model_release) body.target_model_release = state.upstreamStatus.latest_model_release;
+      await apiJson("/api/upstream/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      pollUpstreamSyncStatus();
+    } catch (err) {
+      line.textContent = `無法啟動同步：${err.message}`;
+      syncBtn.disabled = false;
+    }
   }
 
   function renderConstraintChips() {
@@ -1014,19 +1342,47 @@
   }
 
   // Results
+  function fmtSignedPct(v, digits = 2) {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
+    const pct = Number(v) * 100;
+    return `${pct >= 0 ? "+" : ""}${pct.toFixed(digits)}%`;
+  }
+
+  function populateCompareSelect(runs, activeRunName) {
+    const cmpSel = $("select-compare-run");
+    if (!cmpSel) return;
+    const prev = cmpSel.value;
+    clear(cmpSel);
+    runs.forEach((r) => {
+      const wr = r.heldout_wr !== null && r.heldout_wr !== undefined ? ` (${fmtPct(r.heldout_wr)})` : "";
+      cmpSel.appendChild(el("option", { value: r.run_name }, `${r.run_name} · ${r.mode === "multi" ? "多領航" : (r.leader || "?")}${wr}`));
+    });
+    if (!runs.length) return;
+    if (prev && runs.some((r) => r.run_name === prev)) cmpSel.value = prev;
+    else {
+      const other = runs.find((r) => r.run_name !== activeRunName);
+      cmpSel.value = other ? other.run_name : runs[0].run_name;
+    }
+  }
+
   async function refreshRunsList() {
     try {
       const data = await apiJson("/api/runs/list");
+      const runs = data.runs || [];
+      state.runsList = runs;
       const sel = $("select-saved-run");
       const prev = sel.value;
       clear(sel);
-      (data.runs || []).forEach((r) => {
+      runs.forEach((r) => {
         const wr = r.heldout_wr !== null && r.heldout_wr !== undefined ? ` (${fmtPct(r.heldout_wr)})` : "";
         sel.appendChild(el("option", { value: r.run_name }, `${r.run_name} · ${r.mode === "multi" ? "多領航" : (r.leader || "?")}${wr}`));
       });
-      if (data.runs && data.runs.length) {
-        sel.value = data.runs.some((r) => r.run_name === prev) ? prev : data.runs[0].run_name;
+      if (runs.length) {
+        sel.value = runs.some((r) => r.run_name === prev) ? prev : runs[0].run_name;
+        populateCompareSelect(runs, sel.value);
         await loadSavedRun(sel.value);
+      } else {
+        populateCompareSelect([], "");
       }
     } catch (err) {
       toast(`讀取實驗清單失敗：${err.message}`);
@@ -1041,6 +1397,167 @@
     } catch {
       $("results-empty").classList.remove("hidden");
       $("results-content").classList.add("hidden");
+      $("btn-deepen-run").disabled = true;
+    }
+  }
+
+  async function runCompareSelected() {
+    const runA = $("select-compare-run").value;
+    const runB = $("select-saved-run").value;
+    if (!runA || !runB) {
+      toast("請先選擇要對比的兩份實驗");
+      return;
+    }
+    try {
+      const qs = new URLSearchParams({ run_a: runA, run_b: runB });
+      const data = await apiJson(`/api/runs/compare?${qs.toString()}`);
+      renderCompareCard(data);
+    } catch (err) {
+      toast(`並排對比失敗：${err.message}`);
+    }
+  }
+
+  function renderCompareCard(data) {
+    const card = $("results-compare-card");
+    card.classList.remove("hidden");
+    $("btn-close-compare").classList.remove("hidden");
+    $("compare-title-text").textContent = `${data.run_a} (A) vs ${data.run_b} (B)`;
+
+    const kpis = $("compare-kpi-strip");
+    clear(kpis);
+    kpis.append(
+      kpiCard(
+        "Held-out WR Δ (B−A)",
+        fmtSignedPct(data.heldout_wr_delta, 2),
+        `${fmtPct(data.heldout_wr_a, 2)} → ${fmtPct(data.heldout_wr_b, 2)}`,
+      ),
+      kpiCard(
+        "vs 人類基準 Δ",
+        `${fmtSignedPct(data.human_delta_a, 2)} → ${fmtSignedPct(data.human_delta_b, 2)}`,
+        "A / B 對上位基準表現",
+      ),
+      kpiCard(
+        "卡種數 A → B",
+        `${data.unique_cards_a ?? "—"} → ${data.unique_cards_b ?? "—"}`,
+        `牌組重疊 ${fmtPct(data.overlap_pct, 1)} (${data.shared_cards ?? 0}/50)`,
+      ),
+      kpiCard(
+        "盲測勝率 A → B",
+        `${fmtPct(data.blind_wr_a, 2)} → ${fmtPct(data.blind_wr_b, 2)}`,
+        "未見變體泛化能力",
+      ),
+    );
+
+    const diffBox = $("compare-diff-chips");
+    clear(diffBox);
+    const added = data.added || [];
+    const changed = data.changed || [];
+    const removed = data.removed || [];
+    added.forEach((it) => {
+      diffBox.appendChild(el("span", { class: "diff-chip add", title: it.name }, `+${it.delta} ${it.card_id}`));
+    });
+    changed.forEach((it) => {
+      const sign = it.delta > 0 ? "+" : "";
+      diffBox.appendChild(el("span", { class: "diff-chip chg", title: it.name }, `${it.card_id} ${it.copies_a}→${it.copies_b} (${sign}${it.delta})`));
+    });
+    removed.forEach((it) => {
+      diffBox.appendChild(el("span", { class: "diff-chip rem", title: it.name }, `${it.delta} ${it.card_id}`));
+    });
+    if (!added.length && !changed.length && !removed.length) {
+      diffBox.appendChild(el("span", { class: "chip" }, "兩份冠軍牌表完全相同"));
+    }
+
+    const tbody = $("compare-matchup-tbody");
+    clear(tbody);
+    (data.matchup_deltas || []).forEach((m) => {
+      const tr = el("tr");
+      const d = m.delta_wr;
+      const dCls = d === null || d === undefined ? "num mono" : (d > 0.0005 ? "num mono delta-pos" : (d < -0.0005 ? "num mono delta-neg" : "num mono"));
+      tr.append(
+        el("td", {}, m.opponent_name || m.opponent_id || "?"),
+        el("td", { class: "num mono" }, fmtPct(m.wr_a)),
+        el("td", { class: "num mono" }, fmtPct(m.wr_b)),
+        el("td", { class: dCls }, fmtSignedPct(d, 2)),
+      );
+      tbody.appendChild(tr);
+    });
+  }
+
+  const AUDIT_STATUS_META = {
+    ok: { cls: "chip xs ok", label: "正常" },
+    no_specialist: { cls: "chip xs warn", label: "無專精" },
+    weak_opponent_warning: { cls: "chip xs bad", label: "弱對手警示" },
+    hard_matchup: { cls: "chip xs warn", label: "劣勢對局" },
+  };
+
+  function renderOppAuditCard(s) {
+    const card = $("res-opp-audit-card");
+    const audit = s.validation?.opponent_audit;
+    const counter = s.validation?.counter_adaptation;
+    const auditRows = Array.isArray(audit?.rows) ? audit.rows : [];
+    const counterRows = Array.isArray(counter?.rows) ? counter.rows : [];
+    if (!auditRows.length && !counterRows.length) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+
+    const badge = $("res-opp-audit-badge");
+    if (audit && audit.total_opponents) {
+      badge.className = audit.all_specialists ? "chip ok" : "chip warn";
+      badge.textContent = `${audit.specialist_count}/${audit.total_opponents} 專精`;
+    } else {
+      badge.className = "chip";
+      badge.textContent = `反制測試 ${counterRows.length} 位`;
+    }
+
+    const auditWrap = $("res-opp-audit-wrap");
+    const tbody = $("res-opp-audit-tbody");
+    clear(tbody);
+    if (auditRows.length) {
+      auditWrap.classList.remove("hidden");
+      auditRows.forEach((r) => {
+        const tr = el("tr");
+        const stMeta = AUDIT_STATUS_META[r.status] || { cls: "chip xs", label: r.status || "—" };
+        const specTd = el("td");
+        specTd.appendChild(el("span", { class: r.has_specialist ? "chip xs ok" : "chip xs warn" }, r.has_specialist ? "專精 v74" : "通用 AI"));
+        const stTd = el("td");
+        stTd.appendChild(el("span", { class: stMeta.cls }, stMeta.label));
+        tr.append(
+          el("td", {}, `${r.opponent_name || r.opponent_id} (${r.leader || ""})`),
+          el("td", { class: "num" }, fmtPct(r.weight)),
+          specTd,
+          el("td", { class: "num mono" }, fmtPct(r.human_wr)),
+          el("td", { class: "num mono" }, fmtPct(r.champ_wr)),
+          el("td", { class: "num" }, String(r.games || 0)),
+          stTd,
+        );
+        tbody.appendChild(tr);
+      });
+    } else {
+      auditWrap.classList.add("hidden");
+    }
+
+    const counterWrap = $("res-counter-adapt-wrap");
+    const cBody = $("res-counter-adapt-tbody");
+    clear(cBody);
+    if (counterRows.length) {
+      counterWrap.classList.remove("hidden");
+      counterRows.forEach((r) => {
+        const tr = el("tr");
+        const d = r.delta_wr;
+        const dCls = d === null || d === undefined ? "num mono" : (d < -0.04 ? "num mono delta-neg" : (d > 0.005 ? "num mono delta-pos" : "num mono"));
+        tr.append(
+          el("td", {}, `${r.opponent_name || r.opponent_id} (${r.leader || ""})`),
+          el("td", { class: "num mono" }, fmtPct(r.before_wr)),
+          el("td", { class: "num mono" }, fmtPct(r.after_wr)),
+          el("td", { class: dCls }, fmtSignedPct(d, 2)),
+          el("td", { class: "num" }, String(r.games || 0)),
+        );
+        cBody.appendChild(tr);
+      });
+    } else {
+      counterWrap.classList.add("hidden");
     }
   }
 
@@ -1058,11 +1575,13 @@
     }
 
     const isMulti = payload.mode === "multi" || Array.isArray(payload.summary?.leaders);
+    $("btn-deepen-run").disabled = isMulti || !payload.run_name;
     $("results-single-charts").classList.toggle("hidden", isMulti);
     $("res-matchup-card").classList.toggle("hidden", isMulti);
     $("res-attr-card").classList.toggle("hidden", isMulti);
     $("res-replays-card").classList.toggle("hidden", isMulti);
     $("res-multi-card").classList.toggle("hidden", !isMulti);
+    if (isMulti) $("res-opp-audit-card").classList.add("hidden");
 
     const kpis = $("results-kpi-strip");
     clear(kpis);
@@ -1081,11 +1600,29 @@
     const s = payload.summary;
     const champVal = (s.validation || {}).champion || {};
     const vsH = (s.validation || {}).vs_human_paired;
+    const tvb = (s.validation || {}).train_vs_blind;
+    const tvbGap = tvb ? (tvb.gap ?? tvb.generalization_gap ?? tvb.delta_wr ?? (tvb.drop !== undefined ? -Number(tvb.drop) : null)) : null;
+    const tvbVal = tvb
+      ? (tvbGap !== null && tvbGap !== undefined ? fmtSignedPct(tvbGap, 2) : fmtPct(tvb.blind_wr, 2))
+      : "—";
+    const tvbSub = tvb
+      ? `訓練 ${fmtPct(tvb.train_wr, 1)} · 盲測 ${fmtPct(tvb.blind_wr, 1)}${(tvb.overfit_warning || tvb.warning) ? " · 注意落差" : ""}`
+      : "未啟用未見變體盲測";
+    const audit = (s.validation || {}).opponent_audit;
+    const auditVal = audit && audit.total_opponents
+      ? `${audit.specialist_count}/${audit.total_opponents} 專精`
+      : "—";
+    const auditSub = audit && audit.total_opponents
+      ? (audit.all_specialists ? "全部對手具專精 v74 AI" : `含 ${audit.total_opponents - audit.specialist_count} 位通用 AI`)
+      : "無對手體檢資料";
+
     kpis.append(
       kpiCard("領航 / 冠軍", s.leader_name || s.leader || "—", s.champion_id || "—"),
       kpiCard("Held-out Meta 勝率", fmtPct(champVal.weighted_wr, 2), `±${fmtPct(champVal.weighted_se, 2)} SE · n=${champVal.total_games || 0}`),
       kpiCard("vs 人類上位表", vsH ? `${vsH.delta_wr >= 0 ? "+" : ""}${(vsH.delta_wr * 100).toFixed(2)}%` : "—", vsH ? `z = ${Number(vsH.z_score).toFixed(2)} (${vsH.n_pairs} 對局)` : "無基準表"),
       kpiCard("Stage-2 LoRA", s.promoted_adapter ? "已升級" : "保留基準", `模式: ${s.search_mode || "hybrid_bandit"} / ${s.objective || "weighted"}`),
+      kpiCard("訓練 vs 盲測落差", tvbVal, tvbSub),
+      kpiCard("專精對手覆蓋", auditVal, auditSub),
     );
 
     renderEvolutionSvg($("res-evo-svg"), s.history || [], (s.validation?.human_baseline || {}).weighted_wr ?? null);
@@ -1095,6 +1632,7 @@
     $("res-deck-text").textContent = deckText;
     $("btn-copy-champion-deck").onclick = () => copyText(deckText, "已複製冠軍 50 張牌表");
 
+    renderOppAuditCard(s);
     renderMatchupTable();
     renderAttrTable();
 
@@ -1186,15 +1724,31 @@
     });
   }
 
+  const ROLE_CHIP_CLASS = {
+    core: "chip xs ok",
+    tech: "chip xs accent",
+    flex: "chip xs",
+    weak: "chip xs bad",
+  };
+  const ROLE_FALLBACK_LABEL = {
+    core: "核心主力",
+    tech: "特定對局 Tech",
+    flex: "彈性卡位",
+    weak: "可優化／反效果",
+  };
+
   function renderAttrTable() {
     const q = $("res-attr-search").value.trim().toLowerCase();
+    const roleFilter = state.attrRoleFilter || "all";
     const rows = [...((state.resultsData?.summary?.attribution_rows) || [])].filter((r) => {
+      if (roleFilter !== "all" && r.role !== roleFilter) return false;
       if (!q) return true;
       return String(r.card_id || "").toLowerCase().includes(q) || String(r.name || "").toLowerCase().includes(q);
     });
     const { key, dir } = state.attrSort;
     rows.sort((a, b) => {
-      const av = a[key] ?? -999; const bv = b[key] ?? -999;
+      const av = a[key] ?? (key === "role" ? "" : -999);
+      const bv = b[key] ?? (key === "role" ? "" : -999);
       return (typeof av === "string" ? av.localeCompare(bv) : (Number(av) - Number(bv))) * dir;
     });
     const tbody = $("res-attr-tbody");
@@ -1202,12 +1756,32 @@
     rows.forEach((r) => {
       const tr = el("tr");
       const d = r.ablation_delta_wr;
+      const roleTd = el("td");
+      if (r.role) {
+        roleTd.appendChild(
+          el("span", { class: ROLE_CHIP_CLASS[r.role] || "chip xs" }, r.role_label_zh || ROLE_FALLBACK_LABEL[r.role] || r.role),
+        );
+      } else {
+        roleTd.textContent = "—";
+      }
+      const topTd = el("td", { class: "top-matchup-cell" });
+      if (r.top_matchup) {
+        topTd.appendChild(document.createTextNode(`${r.top_matchup} `));
+        if (r.top_matchup_delta !== null && r.top_matchup_delta !== undefined) {
+          const tdCls = r.top_matchup_delta > 0.002 ? "mono delta-pos" : (r.top_matchup_delta < -0.002 ? "mono delta-neg" : "mono");
+          topTd.appendChild(el("span", { class: tdCls }, fmtSignedPct(r.top_matchup_delta, 1)));
+        }
+      } else {
+        topTd.textContent = "—";
+      }
       tr.append(
         el("td", { class: "mono" }, r.card_id),
         el("td", {}, r.name),
         el("td", { class: "num" }, r.copies),
+        roleTd,
         el("td", { class: "num mono" }, d !== null && d !== undefined ? `${d >= 0 ? "+" : ""}${(d * 100).toFixed(2)}%` : "—"),
         el("td", { class: "num mono" }, r.ablation_z !== null && r.ablation_z !== undefined ? Number(r.ablation_z).toFixed(2) : "—"),
+        topTd,
         el("td", { class: "num" }, fmtPct(r.opening_wr)),
         el("td", { class: "num" }, fmtPct(r.drawn_wr)),
         el("td", { class: "num" }, fmtPct(r.played_wr)),
@@ -1282,20 +1856,26 @@
   async function init() {
     initTheme();
     document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
-    document.querySelectorAll(".seg-btn").forEach((b) => b.addEventListener("click", () => {
+    document.querySelectorAll(".seg-btn[data-mode]").forEach((b) => b.addEventListener("click", () => {
       state.mode = b.dataset.mode;
-      document.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+      document.querySelectorAll(".seg-btn[data-mode]").forEach((x) => x.classList.toggle("active", x === b));
       $("single-leader-box").classList.toggle("hidden", state.mode !== "single");
       $("multi-leader-box").classList.toggle("hidden", state.mode !== "multi");
       renderMetaSliders();
       updateCliPreview();
     }));
 
+    // Upstream update panel events
+    $("btn-upstream-check").addEventListener("click", checkUpstreamUpdates);
+    $("btn-upstream-close").addEventListener("click", () => $("upstream-panel").classList.add("hidden"));
+    $("btn-upstream-sync").addEventListener("click", startUpstreamSync);
+
     try {
       state.boot = await apiJson("/api/bootstrap");
       $("device-status").textContent = state.boot.device.cuda
         ? `GPU 就緒：${state.boot.device.name}`
         : `CPU 模式 (${state.boot.device.name})`;
+      renderLocalUpstreamBadge(state.boot.upstream);
       populateLeaderSelects("", "leader-select");
       populateLeaderSelects("", "multi-leader-select");
       if (state.boot.leaders.some((l) => l.cardNumber === "OP18-060")) {
@@ -1342,11 +1922,18 @@
         name: `${l.name} (${shortColors(l.colors)})`,
         leader: l.cardNumber,
         weight: 0.05,
+        hasSpecialist: Boolean(l.hasAdapter),
       });
       renderMetaSliders();
       populateAddMetaSelect();
       updateCliPreview();
       toast(`已加入對手 ${l.cardNumber} ${l.name}`);
+    });
+    $("btn-toggle-custom-opp").addEventListener("click", () => $("custom-opp-box").classList.toggle("hidden"));
+    $("btn-parse-add-opp").addEventListener("click", parseAndAddCustomOpponent);
+    $("btn-cancel-deepen").addEventListener("click", () => {
+      setDeepenMode("");
+      toast("已取消接力深化模式");
     });
 
     $("select-format").addEventListener("change", () => {
@@ -1356,7 +1943,7 @@
       state.poolLeader = null;
     });
     $("select-objective").addEventListener("change", () => {
-      $("alpha-field").style.opacity = $("select-objective").value === "minimax_blend" ? "1" : "0.5";
+      updateAlphaFieldLabel();
       updateCliPreview();
     });
     $("input-alpha").addEventListener("input", () => { $("val-alpha").textContent = Number($("input-alpha").value).toFixed(2); updateCliPreview(); });
@@ -1366,9 +1953,28 @@
     });
     $("chk-mirror").addEventListener("change", () => { updateMetaPcts(); updateCliPreview(); });
     $("btn-reset-meta").addEventListener("click", resetMetaForFormat);
-    ["select-search-mode", "select-preset", "input-run-name", "input-seed", "input-batch-size", "input-dynamic-rounds", "input-allowed-sets", "input-max-set", "input-min-2k", "input-max-nonctr"].forEach((id) => {
-      $(id).addEventListener("input", updateCliPreview);
-      $(id).addEventListener("change", updateCliPreview);
+    [
+      "select-search-mode",
+      "select-preset",
+      "input-run-name",
+      "input-seed",
+      "input-batch-size",
+      "input-dynamic-rounds",
+      "input-allowed-sets",
+      "input-max-set",
+      "input-min-2k",
+      "input-max-nonctr",
+      "input-max-unique",
+      "chk-ban-one-ofs",
+      "chk-multi-variant",
+      "chk-use-compile",
+      "chk-counter-adapt",
+      "chk-rerun-screening",
+    ].forEach((id) => {
+      const node = $(id);
+      if (!node) return;
+      node.addEventListener("input", updateCliPreview);
+      node.addEventListener("change", updateCliPreview);
     });
     $("btn-copy-cli").addEventListener("click", () => copyText($("cli-preview").textContent, "已複製 CLI 指令"));
     $("btn-start-run").addEventListener("click", startRun);
@@ -1465,6 +2071,24 @@
     // Results events
     $("btn-refresh-runs").addEventListener("click", refreshRunsList);
     $("select-saved-run").addEventListener("change", (e) => loadSavedRun(e.target.value));
+    $("btn-deepen-run").addEventListener("click", () => {
+      const p = state.resultsData;
+      if (!p || !p.run_name || p.mode === "multi") return;
+      const s = p.summary || {};
+      setDeepenMode(p.run_name, s.leader || null, s.format_name || null);
+      switchTab("config");
+      toast(`已設定接力深化：${p.run_name}`);
+    });
+    $("btn-compare-runs").addEventListener("click", runCompareSelected);
+    $("btn-close-compare").addEventListener("click", () => {
+      $("results-compare-card").classList.add("hidden");
+      $("btn-close-compare").classList.add("hidden");
+    });
+    document.querySelectorAll(".role-filter-btn").forEach((btn) => btn.addEventListener("click", () => {
+      state.attrRoleFilter = btn.dataset.role || "all";
+      document.querySelectorAll(".role-filter-btn").forEach((x) => x.classList.toggle("active", x === btn));
+      renderAttrTable();
+    }));
     $("res-attr-search").addEventListener("input", renderAttrTable);
     $("res-matchup-table").querySelectorAll("th[data-sort]").forEach((th) => th.addEventListener("click", () => {
       const k = th.dataset.sort;
@@ -1488,7 +2112,7 @@
       }
     });
 
-    $("alpha-field").style.opacity = "0.5";
+    updateAlphaFieldLabel();
   }
 
   init();

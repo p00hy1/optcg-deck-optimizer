@@ -204,6 +204,11 @@ def generate_all_reports(
     minimax_alpha: float = 0.25,
     search_mode: str = "hybrid_bandit",
     constraints: dict[str, Any] | None = None,
+    cvar_k: int = 3,
+    consistency_penalty: float = 0.015,
+    multi_variant_opponents: bool = True,
+    use_compile: bool = False,
+    resumed_from: str | None = None,
 ) -> dict[str, Any]:
     """Write all output deliverables (including offline dashboard.html) and return file paths."""
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -249,10 +254,15 @@ def generate_all_reports(
             "cost",
             "counter",
             "copies",
+            "role_label_zh",
             "ablation_replacement",
             "ablation_delta_wr",
             "ablation_se",
             "ablation_z",
+            "positive_matchups",
+            "total_matchups",
+            "top_matchup",
+            "top_matchup_delta",
             "opening_games",
             "opening_wr",
             "drawn_games",
@@ -282,12 +292,20 @@ def generate_all_reports(
     leader_name = f"{leader_info.name} ({leader_id})" if leader_info else leader_id
     champ_val = validation["champion"]
     vs_h = validation.get("vs_human_paired")
+    train_vs_blind = validation.get("train_vs_blind")
+    opponent_audit = validation.get("opponent_audit")
+    counter_adaptation = validation.get("counter_adaptation")
     profile = catalog.deck_profile(champion)
 
+    obj_detail = (
+        f"cvar_k={cvar_k}, penalty={consistency_penalty:.3f}"
+        if objective == "robust_core"
+        else f"α={minimax_alpha:.2f}"
+    )
     md_lines = [
         f"# OPTCG Optimal Decklist Report — {leader_name}",
         "",
-        f"- **Preset**: `{preset_name}` | **Format**: `{format_name}` | **Search Mode**: `{search_mode}` | **Objective**: `{objective}` (α={minimax_alpha:.2f})",
+        f"- **Preset**: `{preset_name}` | **Format**: `{format_name}` | **Search Mode**: `{search_mode}` | **Objective**: `{objective}` ({obj_detail})",
         f"- **Champion ID**: `{champion.short_id()}`",
         (
             f"- **Held-out Meta Win Rate**: **{champ_val['weighted_wr']*100:.2f}%** "
@@ -296,6 +314,8 @@ def generate_all_reports(
             f"n={champ_val['total_games']} games, {champ_val['total_truncated']} truncated)"
         ),
     ]
+    if resumed_from:
+        md_lines.append(f"- **Resumed / Deepened From**: `{resumed_from}`")
     if vs_h is not None and human_wr is not None:
         md_lines.append(
             f"- **vs Human Baseline ({human_wr*100:.2f}%)**: "
@@ -333,17 +353,92 @@ def generate_all_reports(
         "",
         "## 3. Per-Card Attribution (Ablation ΔWR + In-Game Stats)",
         "",
-        "| Card | Name | Qty | Ablation ΔWR | z | Open WR | Drawn WR | Played WR | Play Rate |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Card | Name | Qty | Role | Ablation ΔWR | z | Pos Matchups | Top Matchup | Open WR | Drawn WR | Played WR | Play Rate |",
+        "| --- | --- | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
     ]
     for r in attribution_rows:
         ab_d = f"{r['ablation_delta_wr']*100:+.2f}%" if r["ablation_delta_wr"] is not None else "—"
         ab_z = f"{r['ablation_z']:.2f}" if r["ablation_z"] is not None else "—"
+        role_txt = str(r.get("role_label_zh") or r.get("role") or "—")
+        tot_m = r.get("total_matchups")
+        pos_txt = f"{r.get('positive_matchups', 0)}/{tot_m}" if tot_m else "—"
+        top_m = str(r.get("top_matchup") or "")
+        top_d = r.get("top_matchup_delta")
+        if top_m and top_d is not None:
+            top_txt = f"{top_m} ({top_d*100:+.1f}%)"
+        elif top_m:
+            top_txt = top_m
+        else:
+            top_txt = "—"
         md_lines.append(
-            f"| `{r['card_id']}` | {r['name']} | {r['copies']} | {ab_d} | {ab_z} | "
+            f"| `{r['card_id']}` | {r['name']} | {r['copies']} | {role_txt} | {ab_d} | {ab_z} | "
+            f"{pos_txt} | {top_txt} | "
             f"{_fmt_pct(r['opening_wr'])} | {_fmt_pct(r['drawn_wr'])} | "
             f"{_fmt_pct(r['played_wr'])} | {r['play_rate']*100:.1f}% |"
         )
+
+    if isinstance(train_vs_blind, dict):
+        md_lines += [
+            "",
+            "## Train vs Blind Generalization Gap",
+            "",
+            "| Split | Win Rate | Games |",
+            "| --- | ---: | ---: |",
+            f"| Train Variants | {_fmt_pct(train_vs_blind.get('train_wr'))} | {train_vs_blind.get('train_games', 0)} |",
+            f"| Blind Variants | {_fmt_pct(train_vs_blind.get('blind_wr'))} | {train_vs_blind.get('blind_games', 0)} |",
+        ]
+        gap = train_vs_blind.get("gap")
+        if gap is not None:
+            md_lines.append("")
+            md_lines.append(f"- **Generalization Gap (Train − Blind)**: **{gap*100:+.2f}%**")
+
+    if isinstance(opponent_audit, dict):
+        audit_rows = opponent_audit.get("rows") or []
+        spec_cnt = int(opponent_audit.get("specialist_count", 0))
+        tot_opps = int(opponent_audit.get("total_opponents", len(audit_rows)))
+        warn_cnt = sum(1 for row in audit_rows if row.get("status") == "weak_opponent_warning")
+        no_spec_cnt = sum(1 for row in audit_rows if row.get("status") == "no_specialist")
+        md_lines += [
+            "",
+            "## Opponent Strength Audit",
+            "",
+            (
+                f"- **Specialist Coverage**: {spec_cnt}/{tot_opps} "
+                f"({'all specialists' if opponent_audit.get('all_specialists') else 'missing specialists'})"
+                f" | **Warnings**: {warn_cnt} weak-opponent, {no_spec_cnt} no-specialist"
+            ),
+            "",
+            "| Opponent | Leader | Weight | Specialist | Champ WR | Human WR | Games | Status |",
+            "| --- | --- | ---: | :---: | ---: | ---: | ---: | --- |",
+        ]
+        for row in audit_rows:
+            spec_flag = "Yes" if row.get("has_specialist") else "No"
+            md_lines.append(
+                f"| {row.get('opponent_name', row.get('opponent_id', ''))} (`{row.get('opponent_id', '')}`) | "
+                f"`{row.get('leader', '')}` | {float(row.get('weight', 0.0))*100:.1f}% | {spec_flag} | "
+                f"{_fmt_pct(row.get('champ_wr'))} | {_fmt_pct(row.get('human_wr'))} | "
+                f"{row.get('games', 0)} | `{row.get('status', 'ok')}` |"
+            )
+
+    if isinstance(counter_adaptation, dict) and (counter_adaptation.get("rows") or counter_adaptation.get("tested", 0)):
+        ca_rows = counter_adaptation.get("rows") or []
+        md_lines += [
+            "",
+            "## Counter-Adaptation Stress Test",
+            "",
+            f"- **Opponents Tested**: {counter_adaptation.get('tested', len(ca_rows))}",
+            "",
+            "| Opponent | Leader | Before WR | After WR | ΔWR | Games |",
+            "| --- | --- | ---: | ---: | ---: | ---: |",
+        ]
+        for row in ca_rows:
+            ca_delta = row.get("delta_wr")
+            delta_txt = f"{ca_delta*100:+.2f}%" if ca_delta is not None else "—"
+            md_lines.append(
+                f"| {row.get('opponent_name', row.get('opponent_id', ''))} (`{row.get('opponent_id', '')}`) | "
+                f"`{row.get('leader', '')}` | {_fmt_pct(row.get('before_wr'))} | "
+                f"{_fmt_pct(row.get('after_wr'))} | {delta_txt} | {row.get('games', 0)} |"
+            )
 
     md_lines += [
         "",
@@ -392,11 +487,19 @@ def generate_all_reports(
         "objective": objective,
         "minimax_alpha": minimax_alpha,
         "search_mode": search_mode,
+        "cvar_k": cvar_k,
+        "consistency_penalty": consistency_penalty,
+        "multi_variant_opponents": multi_variant_opponents,
+        "use_compile": use_compile,
+        "resumed_from": resumed_from,
         "constraints": constraints or {},
         "champion_id": champion.short_id(),
         "champion_cards": dict(champion.cards),
         "champion_profile": profile,
         "validation": validation,
+        "train_vs_blind": train_vs_blind,
+        "opponent_audit": opponent_audit,
+        "counter_adaptation": counter_adaptation,
         "human_diff": human_diff,
         "ppo_cycles": ppo_cycles,
         "polish_log": polish_log,

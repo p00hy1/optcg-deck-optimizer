@@ -97,6 +97,34 @@ def autocast_bfloat16_enabled(device: torch.device, use_amp: bool) -> bool:
     )
 
 
+_COMPILE_WARNING_EMITTED = False
+
+
+def maybe_compile_model(
+    model: CompactScorerPyTorch,
+    device: torch.device,
+    *,
+    use_compile: bool = False,
+) -> CompactScorerPyTorch:
+    """Optionally wrap a CUDA model with `torch.compile`, falling back to eager safely."""
+    global _COMPILE_WARNING_EMITTED
+    if not use_compile or device.type != "cuda" or not hasattr(torch, "compile"):
+        return model
+    try:
+        compiled = torch.compile(model, mode="reduce-overhead", dynamic=True)
+        # Ensure attribute lookups used by score_decisions_batch remain accessible.
+        _ = (compiled.globs, compiled.card_nums, compiled.opts)
+        return compiled  # type: ignore[return-value]
+    except (RuntimeError, TypeError, ValueError, OSError, AttributeError) as exc:
+        if not _COMPILE_WARNING_EMITTED:
+            _COMPILE_WARNING_EMITTED = True
+            print(
+                f"[model] torch.compile failed ({exc}); falling back to eager execution.",
+                flush=True,
+            )
+        return model
+
+
 class CompactLinear(nn.Module):
     """Linear layer matching MLX `Linear` with optional low-rank LoRA branch."""
 

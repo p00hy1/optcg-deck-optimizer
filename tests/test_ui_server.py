@@ -480,5 +480,246 @@ def test_auto_run_name_generation_and_defaults(ui_url):
     assert "flush=True" in cell5
 
 
+def test_v2_bootstrap_variants_and_parse_deck(ui_url):
+    base, _ = ui_url
+    code_b, raw_b, _ = _http_get(f"{base}/api/bootstrap")
+    assert code_b == 200
+    boot = json.loads(raw_b)
+    assert "upstream" in boot
+    assert set(boot["upstream"].keys()) >= {"current_sha", "current_model_release"}
+    assert all("hasSpecialist" in opp for opp in boot["meta"]["standard"])
+    assert all("hasSpecialist" in opp for opp in boot["meta"]["extra"])
+
+    code_v, raw_v, _ = _http_get(f"{base}/api/opponents/variants?leader=OP09-042&format=standard")
+    assert code_v == 200
+    vdata = json.loads(raw_v)
+    assert vdata["leader"] == "OP09-042"
+    assert len(vdata["train_variants"]) == 4
+    assert len(vdata["blind_variants"]) == 3
+    assert vdata["has_specialist"] is True
+
+    code_bad_l, _, _ = _http_get(f"{base}/api/opponents/variants?leader=..%2Fbad")
+    assert code_bad_l == 400
+
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    valid_deck = cat.default_community_deck("OP18-060")
+    assert valid_deck is not None
+    code_ok, parsed = _http_post(
+        f"{base}/api/opponents/parse-deck",
+        {"text": valid_deck.to_sim_text(), "format": "standard"},
+    )
+    assert code_ok == 200
+    assert parsed["valid"] is True
+    assert parsed["leader"] == "OP18-060"
+    assert parsed["total_cards"] == 50
+    assert parsed["has_specialist"] is True
+    assert parsed["cards"] == valid_deck.cards
+
+    code_bad, bad_res = _http_post(
+        f"{base}/api/opponents/parse-deck",
+        {"text": "not a valid deck line!!!", "format": "standard"},
+    )
+    assert code_bad == 400
+    assert "error" in bad_res
+
+    code_empty, _ = _http_post(f"{base}/api/opponents/parse-deck", {"text": "   "})
+    assert code_empty == 400
 
 
+def test_v2_runs_compare_and_fallback_and_traversal_guards(ui_url):
+    base, runs_dir = ui_url
+    run_b = runs_dir / "demo_op18_060_v2"
+    (run_b / "checkpoints").mkdir(parents=True)
+    (run_b / "checkpoints" / "final_summary.json").write_text(
+        json.dumps(
+            {
+                "leader": "OP18-060",
+                "leader_name": "Saint Gunko",
+                "champion_cards": {"OP18-093": 4, "OP18-084": 1},
+                "validation": {
+                    "champion": {
+                        "weighted_wr": 0.64,
+                        "weighted_se": 0.02,
+                        "total_games": 80,
+                        "per_matchup": [
+                            {"opponent_id": "OP09-042#0", "opponent_name": "Buggy", "win_rate": 0.62}
+                        ],
+                    },
+                    "blind_generalization": {"weighted_wr": 0.60},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code_c, raw_c, _ = _http_get(f"{base}/api/runs/compare?run_a=demo_op18_060&run_b=demo_op18_060_v2")
+    assert code_c == 200
+    cmp_data = json.loads(raw_c)
+    assert cmp_data["run_a"] == "demo_op18_060"
+    assert cmp_data["run_b"] == "demo_op18_060_v2"
+    assert cmp_data["heldout_wr_a"] == pytest.approx(0.58)
+    assert cmp_data["heldout_wr_b"] == pytest.approx(0.64)
+    assert cmp_data["heldout_wr_delta"] == pytest.approx(0.06)
+    assert any(x["card_id"] == "OP18-084" and x["delta"] == 1 for x in cmp_data["added"])
+    assert any(x["card_id"] == "OP18-093" and x["delta"] == -1 for x in cmp_data["changed"])
+    assert any(m["opponent_id"] == "OP09-042#0" and m["wr_b"] == pytest.approx(0.62) for m in cmp_data["matchup_deltas"])
+
+    code_miss, _, _ = _http_get(f"{base}/api/runs/compare?run_a=demo_op18_060&run_b=nonexistent_run")
+    assert code_miss == 404
+
+    for bad_q in (
+        "run_a=..%2Fetc&run_b=demo_op18_060",
+        "run_a=demo_op18_060&run_b=bad$name",
+    ):
+        code_bad, _, _ = _http_get(f"{base}/api/runs/compare?{bad_q}")
+        assert code_bad == 400
+
+
+def test_v2_upstream_status_and_sync_endpoints(ui_url, monkeypatch):
+    base, _ = ui_url
+    mock_status = {
+        "ok": True,
+        "current_sha": "1111111",
+        "latest_sha": "2222222",
+        "commits_behind": 3,
+        "current_model_release": "model-v74-ppo",
+        "latest_model_release": "model-v75-ppo",
+        "has_engine_update": True,
+        "has_model_update": True,
+        "latest_commit_message": "Add OP19 support",
+        "latest_commit_date": "2026-12-30T00:00:00Z",
+        "checked_at": 1700000000.0,
+    }
+    monkeypatch.setattr("optcg_opt.ui_server.check_upstream_status", lambda _dir: mock_status)
+
+    code_u, raw_u, _ = _http_get(f"{base}/api/upstream/status")
+    assert code_u == 200
+    assert json.loads(raw_u) == mock_status
+
+    gate = threading.Event()
+
+    def _fake_sync(_art, _repo, *, target_sha=None, target_model_release=None):
+        gate.wait(timeout=2.0)
+        return {
+            "ok": True,
+            "stage": "complete",
+            "rolled_back": False,
+            "target_sha": target_sha,
+            "target_model_release": target_model_release,
+        }
+
+    monkeypatch.setattr("optcg_opt.ui_server.safe_sync_upstream", _fake_sync)
+
+    code_s1, st1 = _http_post(
+        f"{base}/api/upstream/sync",
+        {"target_sha": "2222222", "target_model_release": "model-v75-ppo"},
+    )
+    assert code_s1 == 202 and st1["status"] == "running"
+
+    code_dup, _ = _http_post(f"{base}/api/upstream/sync", {})
+    assert code_dup == 409
+
+    gate.set()
+    final_st = None
+    for _ in range(30):
+        _, raw_ss, _ = _http_get(f"{base}/api/upstream/sync-status")
+        ss = json.loads(raw_ss)
+        if ss["status"] in ("succeeded", "failed"):
+            final_st = ss
+            break
+        time.sleep(0.05)
+    assert final_st is not None and final_st["status"] == "succeeded"
+    assert final_st["result"]["target_model_release"] == "model-v75-ppo"
+
+
+def test_v2_run_manager_build_command_flags_and_resume_validation(tmp_path: Path):
+    import yaml
+
+    from optcg_opt.ui_server import RunManager
+
+    runs_dir = tmp_path / "runs"
+    prev_run = runs_dir / "prev_op18_run"
+    prev_run.mkdir(parents=True)
+    work_dir = runs_dir / "next_op18_run"
+    rm = RunManager(ARTIFACTS, runs_dir)
+
+    cmd, mode = rm._build_command(
+        {
+            "mode": "single",
+            "leader": "OP18-060",
+            "multi_variant_opponents": False,
+            "use_compile": True,
+            "rerun_screening": True,
+            "counter_adapt_top_k": 3,
+            "resume_from_run": "prev_op18_run",
+            "constraints": {
+                "max_unique_cards": 15,
+                "min_copies_per_card": 2,
+            },
+            "custom_meta_opponents": [
+                {
+                    "id": "custom-op09-042",
+                    "name": "Custom Buggy",
+                    "leader": "OP09-042",
+                    "weight": 0.25,
+                    "cards": {"OP09-043": 4},
+                    "variant_decks": [{"OP09-043": 4}],
+                    "variant_labels": ["v1"],
+                    "blind_variant_decks": [{"OP09-043": 3}],
+                    "blind_variant_labels": ["b1"],
+                }
+            ],
+        },
+        work_dir,
+    )
+    assert mode == "single"
+    assert cmd[cmd.index("--objective") + 1] == "robust_core"
+    assert cmd[cmd.index("--cvar-k") + 1] == "3"
+    assert cmd[cmd.index("--consistency-penalty") + 1] == "0.015"
+    assert cmd[cmd.index("--max-unique-cards") + 1] == "15"
+    assert cmd[cmd.index("--min-copies-per-card") + 1] == "2"
+    assert "--no-multi-variant" in cmd
+    assert "--use-compile" in cmd
+    assert "--rerun-screening" in cmd
+    assert cmd[cmd.index("--counter-adapt-top-k") + 1] == "3"
+    assert cmd[cmd.index("--resume-from") + 1] == str(prev_run.resolve())
+
+    meta_yaml = yaml.safe_load((work_dir / "ui_custom_meta.yaml").read_text(encoding="utf-8"))
+    opp = meta_yaml["opponents"][0]
+    assert opp["cards"] == {"OP09-043": 4}
+    assert opp["variant_decks"] == [{"OP09-043": 4}]
+    assert opp["variant_labels"] == ["v1"]
+    assert opp["blind_variant_decks"] == [{"OP09-043": 3}]
+    assert opp["blind_variant_labels"] == ["b1"]
+
+    with pytest.raises(ValueError):
+        rm._build_command(
+            {"mode": "single", "leader": "OP18-060", "resume_from_run": "../etc"},
+            work_dir,
+        )
+    with pytest.raises(ValueError):
+        rm._build_command(
+            {"mode": "single", "leader": "OP18-060", "resume_from_run": "does_not_exist"},
+            work_dir,
+        )
+
+    html_body = (REPO_ROOT / "src" / "optcg_opt" / "ui_assets" / "index.html").read_text(encoding="utf-8")
+    for elem_id in (
+        "btn-upstream-check",
+        "upstream-badge",
+        "upstream-panel",
+        "deepen-banner",
+        "chk-rerun-screening",
+        "input-max-unique",
+        "chk-ban-one-ofs",
+        "chk-multi-variant",
+        "chk-use-compile",
+        "chk-counter-adapt",
+        "btn-deepen-run",
+        "select-compare-run",
+        "btn-compare-runs",
+        "results-compare-card",
+        "res-opp-audit-card",
+        "res-attr-role-filters",
+    ):
+        assert f'id="{elem_id}"' in html_body, f"Missing element #{elem_id}"

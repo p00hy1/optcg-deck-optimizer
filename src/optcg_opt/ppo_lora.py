@@ -102,6 +102,77 @@ def build_trainable_pilot(
     return model, meta
 
 
+def _sample_sharp_action(
+    probs: np.ndarray,
+    *,
+    greedy_prob: float,
+    temperature: float,
+    rng: np.random.Generator,
+) -> int:
+    """Sample an action sharply (greedy with `greedy_prob`, else low-temperature softmax)."""
+    n = len(probs)
+    if n <= 1:
+        return 0
+    if rng.random() < greedy_prob or temperature <= 1e-4:
+        return int(np.argmax(probs))
+    clean = np.nan_to_num(probs.astype(np.float64), nan=0.0, posinf=1.0, neginf=0.0)
+    logits = np.log(np.clip(clean, 1e-12, 1.0)) / float(temperature)
+    logits -= float(np.max(logits))
+    exp_l = np.exp(logits)
+    s = float(exp_l.sum())
+    if not math.isfinite(s) or s <= 0.0:
+        p = np.full((n,), 1.0 / n, dtype=np.float64)
+    else:
+        p = exp_l / s
+    return int(rng.choice(n, p=p))
+
+
+def compute_pfsp_weights(
+    base_weights: np.ndarray,
+    opp_ids: list[str],
+    ema_wr: dict[str, float],
+    *,
+    pfsp_alpha: float = 0.5,
+    pfsp_power: float = 2.0,
+) -> np.ndarray:
+    """Compute Prioritized Fictitious Self-Play opponent weights mixed with base meta weights."""
+    n = len(opp_ids)
+    base_arr = np.asarray(base_weights, dtype=np.float64)
+    if len(base_arr) != n:
+        raise ValueError(f"base_weights length ({len(base_arr)}) != opp_ids length ({n})")
+    if n == 0:
+        return np.empty((0,), dtype=np.float64)
+
+    base_clean = np.where(np.isfinite(base_arr) & (base_arr > 0.0), base_arr, 0.0)
+    b_sum = float(base_clean.sum())
+    if not math.isfinite(b_sum) or b_sum <= 0.0:
+        base_norm = np.full((n,), 1.0 / n, dtype=np.float64)
+    else:
+        base_norm = base_clean / b_sum
+
+    pfsp_raw = np.empty((n,), dtype=np.float64)
+    power = float(pfsp_power)
+    for i, oid in enumerate(opp_ids):
+        raw_wr = float(ema_wr.get(oid, 0.5))
+        if not math.isfinite(raw_wr):
+            raw_wr = 0.5
+        wr = max(0.0, min(1.0, raw_wr))
+        pfsp_raw[i] = base_norm[i] * ((1.05 - wr) ** power)
+
+    p_sum = float(pfsp_raw.sum())
+    if not math.isfinite(p_sum) or p_sum <= 0.0:
+        pfsp_norm = base_norm
+    else:
+        pfsp_norm = pfsp_raw / p_sum
+
+    alpha = max(0.0, min(1.0, float(pfsp_alpha)))
+    mixed = (1.0 - alpha) * base_norm + alpha * pfsp_norm
+    m_sum = float(mixed.sum())
+    if not math.isfinite(m_sum) or m_sum <= 0.0:
+        return np.full((n,), 1.0 / n, dtype=np.float64)
+    return mixed / m_sum
+
+
 @dataclass
 class PPOTrajectorySample:
     decision: dict[str, Any]
@@ -128,28 +199,37 @@ def _collect_rollout(
     lam: float,
     rng: np.random.Generator,
     seed_prefix: str,
+    opp_weight_overrides: np.ndarray | None = None,
+    opponent_greedy_prob: float = 0.7,
+    opponent_temperature: float = 0.4,
+    fixed_opponent_model: tuple[CompactScorerPyTorch, LoadedPackMeta] | None = None,
     on_progress: Callable[[int, int, int], None] | None = None,
-) -> tuple[list[PPOTrajectorySample], dict[str, float]]:
+) -> tuple[list[PPOTrajectorySample], dict[str, Any]]:
     if not decks or not opponents or target_decisions <= 0:
         return [], {
             "decisions": 0.0,
             "games_finished": 0.0,
             "games_truncated": 0.0,
             "rollout_wr": 0.0,
+            "per_opp_wr": {},
         }
 
-    opp_weights = np.array(
-        [
-            float(o.weight) if (math.isfinite(float(o.weight)) and float(o.weight) > 0.0) else 0.0
-            for o in opponents
-        ],
-        dtype=np.float64,
-    )
-    w_sum = float(opp_weights.sum())
+    if opp_weight_overrides is not None and len(opp_weight_overrides) == len(opponents):
+        raw_weights = np.asarray(opp_weight_overrides, dtype=np.float64)
+        raw_weights = np.where(np.isfinite(raw_weights) & (raw_weights > 0.0), raw_weights, 0.0)
+    else:
+        raw_weights = np.array(
+            [
+                float(o.weight) if (math.isfinite(float(o.weight)) and float(o.weight) > 0.0) else 0.0
+                for o in opponents
+            ],
+            dtype=np.float64,
+        )
+    w_sum = float(raw_weights.sum())
     opp_weights = (
-        opp_weights / w_sum
+        raw_weights / w_sum
         if (math.isfinite(w_sum) and w_sum > 0.0)
-        else np.full(len(opponents), 1.0 / len(opponents))
+        else np.full(len(opponents), 1.0 / len(opponents), dtype=np.float64)
     )
 
     next_slot_id = 1
@@ -161,6 +241,8 @@ def _collect_rollout(
     wins = 0
     losses = 0
     truncated = 0
+    per_opp_wins: dict[str, int] = {}
+    per_opp_losses: dict[str, int] = {}
 
     def _safe_sample_action(probs: np.ndarray) -> tuple[int, float]:
         p = probs.astype(np.float64)
@@ -189,9 +271,16 @@ def _collect_rollout(
             "seed": seed,
             "startingPlayer": "p1",
         }
+        if opp.variant_decks:
+            v_idx = sid % len(opp.variant_decks)
+            opp_cards = opp.variant_decks[v_idx]
+            opp_seed_key = f"opp-{opp.id}-v{v_idx}"
+        else:
+            opp_cards = opp.cards
+            opp_seed_key = f"opp-{opp.id}"
         opp_deck_asset = (
-            Deck(leader=opp.leader, cards=opp.cards).to_deck_asset(seed_key=f"opp-{opp.id}")
-            if opp.cards
+            Deck(leader=opp.leader, cards=opp_cards).to_deck_asset(seed_key=opp_seed_key)
+            if opp_cards
             else None
         )
         if cand_seat == "p1":
@@ -210,6 +299,7 @@ def _collect_rollout(
         active_jobs[sid] = {
             "slot_id": sid,
             "cand_seat": cand_seat,
+            "opp_id": opp.id,
             "opp_leader": opp.leader.upper(),
             "use_league": use_league,
         }
@@ -224,10 +314,13 @@ def _collect_rollout(
             truncated += 1
             return
         won = res["winner"] == job["cand_seat"]
+        opp_id = job["opp_id"]
         if won:
             wins += 1
+            per_opp_wins[opp_id] = per_opp_wins.get(opp_id, 0) + 1
         else:
             losses += 1
+            per_opp_losses[opp_id] = per_opp_losses.get(opp_id, 0) + 1
         if not traj:
             return
         rewards = [0.0] * len(traj)
@@ -331,14 +424,22 @@ def _collect_rollout(
                 use_amp=evaluator.use_amp,
             )
             for (sid, _), probs in zip(league_items, probs_list):
-                chosen[sid], _ = _safe_sample_action(probs)
+                chosen[sid] = _sample_sharp_action(
+                    probs,
+                    greedy_prob=opponent_greedy_prob,
+                    temperature=opponent_temperature,
+                    rng=rng,
+                )
 
         ordered_opp_keys = sorted(
             opp_groups.keys(), key=lambda k: 0 if k in evaluator._specialist_cache else 1
         )
         for opp_key in ordered_opp_keys:
             items = opp_groups[opp_key]
-            om, ometa = evaluator.get_specialist(opp_key)
+            if fixed_opponent_model is not None:
+                om, ometa = fixed_opponent_model
+            else:
+                om, ometa = evaluator.get_specialist(opp_key)
             probs_list, _ = score_decisions_batch(
                 om,
                 ometa,
@@ -348,7 +449,12 @@ def _collect_rollout(
                 use_amp=evaluator.use_amp,
             )
             for (sid, _), probs in zip(items, probs_list):
-                chosen[sid], _ = _safe_sample_action(probs)
+                chosen[sid] = _sample_sharp_action(
+                    probs,
+                    greedy_prob=opponent_greedy_prob,
+                    temperature=opponent_temperature,
+                    rng=rng,
+                )
 
         active_obs.clear()
         step_results = env.step_fast(chosen)
@@ -384,11 +490,18 @@ def _collect_rollout(
     active_jobs.clear()
 
     total_finished = wins + losses
-    stats = {
+    per_opp_wr: dict[str, float] = {}
+    for oid in set(per_opp_wins) | set(per_opp_losses):
+        w = per_opp_wins.get(oid, 0)
+        l_cnt = per_opp_losses.get(oid, 0)
+        if w + l_cnt > 0:
+            per_opp_wr[oid] = w / (w + l_cnt)
+    stats: dict[str, Any] = {
         "decisions": float(len(samples)),
         "games_finished": float(total_finished),
         "games_truncated": float(truncated),
         "rollout_wr": (wins / total_finished) if total_finished > 0 else 0.0,
+        "per_opp_wr": per_opp_wr,
     }
     return samples, stats
 
@@ -599,12 +712,53 @@ def train_ppo_lora_pilot(
             else cfg.games_per_batch
         )
 
+        opponents = list(evaluator.meta_opponents)
+        base_opp_weights = np.array(
+            [
+                float(o.weight) if (math.isfinite(float(o.weight)) and float(o.weight) > 0.0) else 0.0
+                for o in opponents
+            ],
+            dtype=np.float64,
+        )
+        opp_ids = [o.id for o in opponents]
+        ema_opp_wr: dict[str, float] = {}
+        last_pfsp_weights = compute_pfsp_weights(
+            base_opp_weights,
+            opp_ids,
+            ema_opp_wr,
+            pfsp_alpha=cfg.pfsp_alpha,
+            pfsp_power=cfg.pfsp_power,
+        )
+        best_rollout_wr = -1.0
+        stale_iters = 0
+        early_stopped = False
+
         iter_logs: list[dict[str, Any]] = []
         for it in range(cfg.iterations):
             frac = it / max(1, cfg.iterations - 1) if cfg.iterations > 1 else 1.0
             lr = cfg.lr + (cfg.lr_final - cfg.lr) * frac
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
+
+            if cfg.pfsp_alpha > 0.0 and opponents:
+                pfsp_weights = compute_pfsp_weights(
+                    base_opp_weights,
+                    opp_ids,
+                    ema_opp_wr,
+                    pfsp_alpha=cfg.pfsp_alpha,
+                    pfsp_power=cfg.pfsp_power,
+                )
+                last_pfsp_weights = pfsp_weights
+                weight_override: np.ndarray | None = pfsp_weights
+            else:
+                weight_override = None
+                if opponents:
+                    b_sum = float(base_opp_weights.sum())
+                    last_pfsp_weights = (
+                        base_opp_weights / b_sum
+                        if (math.isfinite(b_sum) and b_sum > 0.0)
+                        else np.full(len(opponents), 1.0 / len(opponents), dtype=np.float64)
+                    )
 
             last_heartbeat_t = time.monotonic()
 
@@ -634,7 +788,7 @@ def train_ppo_lora_pilot(
                 meta,
                 league_snapshot,
                 candidate_decks,
-                evaluator.meta_opponents,
+                opponents,
                 target_decisions=cfg.decisions_per_iter,
                 games_per_batch=effective_games_per_batch,
                 league_prob=cfg.league_prob,
@@ -642,8 +796,20 @@ def train_ppo_lora_pilot(
                 lam=cfg.lam,
                 rng=rng,
                 seed_prefix=f"{seed_prefix}-it{it}",
+                opp_weight_overrides=weight_override,
+                opponent_greedy_prob=cfg.opponent_greedy_prob,
+                opponent_temperature=cfg.opponent_temperature,
                 on_progress=_rollout_cb,
             )
+            per_opp_wr = r_stats.get("per_opp_wr", {})
+            if isinstance(per_opp_wr, dict):
+                for oid, wr in per_opp_wr.items():
+                    wr_f = float(wr)
+                    if oid in ema_opp_wr:
+                        ema_opp_wr[oid] = 0.3 * wr_f + 0.7 * ema_opp_wr[oid]
+                    else:
+                        ema_opp_wr[oid] = wr_f
+
             last_metrics: dict[str, float] = {
                 "policy_loss": 0.0,
                 "value_loss": 0.0,
@@ -673,12 +839,31 @@ def train_ppo_lora_pilot(
             iter_logs.append(log_entry)
             if on_iter is not None:
                 on_iter(it + 1, cfg.iterations, log_entry)
+            rollout_wr = float(r_stats["rollout_wr"])
+            approx_kl = float(last_metrics.get("approx_kl", 0.0))
             print(
                 f"[ppo-lora] iter {it + 1}/{cfg.iterations} lr={lr:.2e} "
-                f"rollout_wr={r_stats['rollout_wr']:.3f} dec={int(r_stats['decisions'])} "
-                f"kl={last_metrics.get('approx_kl', 0.0):.4f}",
+                f"rollout_wr={rollout_wr:.3f} dec={int(r_stats['decisions'])} "
+                f"kl={approx_kl:.4f}",
                 flush=True,
             )
+
+            if cfg.early_stop_patience > 0 and it >= max(2, cfg.iterations // 2):
+                if approx_kl < 0.003 and rollout_wr <= best_rollout_wr + 0.005:
+                    stale_iters += 1
+                else:
+                    stale_iters = 0
+                    best_rollout_wr = max(best_rollout_wr, rollout_wr)
+                if stale_iters >= cfg.early_stop_patience:
+                    print(
+                        f"[ppo-lora] early stop at iter {it + 1}/{cfg.iterations} "
+                        f"(rollout_wr={rollout_wr:.3f}, best={best_rollout_wr:.3f}, kl={approx_kl:.4f})",
+                        flush=True,
+                    )
+                    early_stopped = True
+                    break
+            elif rollout_wr > best_rollout_wr:
+                best_rollout_wr = rollout_wr
 
         # Save candidate LoRA state & export adapter JSON
         cand_pt = out_dir / f"lora-{leader_id.lower()}-candidate.pt"
@@ -754,6 +939,10 @@ def train_ppo_lora_pilot(
             "pilot_delta_se": diff.se,
             "pilot_delta_z": diff.z_score,
             "pilot_pairs": diff.n_pairs,
+            "early_stopped": early_stopped,
+            "final_pfsp_weights": {
+                oid: float(w) for oid, w in zip(opp_ids, last_pfsp_weights.tolist())
+            },
             "iterations": iter_logs,
         }
     finally:
@@ -768,3 +957,191 @@ def train_ppo_lora_pilot(
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
+
+
+def run_counter_adaptation_stress_test(
+    *,
+    env: NativeRustEnv,
+    evaluator: PairedEvaluator,
+    champion: Deck,
+    champion_model: CompactScorerPyTorch | None,
+    champion_meta: LoadedPackMeta | None,
+    top_k: int = 3,
+    adapt_iters: int = 4,
+    decisions_per_iter: int = 4096,
+    eval_seeds: int = 32,
+    seed_prefix: str = "counter",
+    rng_seed: int = 77,
+) -> dict[str, Any]:
+    """Stress-test a champion deck by briefly counter-adapting top meta opponent pilots."""
+    if top_k <= 0:
+        return {"tested": 0, "rows": []}
+
+    eligible: list[MetaOpponent] = []
+    for opp in evaluator.meta_opponents:
+        if opp.is_mirror:
+            continue
+        if opp.cards or (opp.variant_decks and opp.variant_decks[0]):
+            eligible.append(opp)
+    eligible.sort(key=lambda o: float(o.weight), reverse=True)
+    targets = eligible[:top_k]
+    if not targets:
+        return {"tested": 0, "rows": []}
+
+    device = evaluator.device
+    use_amp = evaluator.use_amp
+    rng = np.random.default_rng(rng_seed)
+
+    if champion_model is not None and champion_meta is not None:
+        champ_m, champ_meta = champion_model, champion_meta
+    else:
+        champ_m, champ_meta = evaluator.get_specialist(champion.leader)
+
+    champ_as_opp = MetaOpponent(
+        id=champion.short_id(),
+        name=f"Champion ({champion.leader})",
+        leader=champion.leader,
+        weight=1.0,
+        cards=dict(champion.cards),
+        is_mirror=False,
+    )
+
+    rows: list[dict[str, Any]] = []
+    for idx, opp in enumerate(targets):
+        opp_cards = (
+            dict(opp.cards)
+            if opp.cards
+            else dict(opp.variant_decks[0])  # type: ignore[index]
+        )
+        opp_deck = Deck(leader=opp.leader, cards=opp_cards)
+        opp_eval = MetaOpponent(
+            id=opp.id,
+            name=opp.name,
+            leader=opp.leader,
+            weight=1.0,
+            cards=opp_cards,
+            is_mirror=False,
+        )
+        eval_prefix = f"{seed_prefix}-{idx}-eval"
+        before_res = evaluator.evaluate(
+            champion,
+            eval_seeds,
+            eval_prefix,
+            candidate_model=champ_m,
+            candidate_meta=champ_meta,
+            opponents=[opp_eval],
+        )
+        before_wr = float(before_res.weighted_wr)
+
+        adapt_cfg = PPOLoRAConfig(
+            iterations=max(0, int(adapt_iters)),
+            decisions_per_iter=max(1, int(decisions_per_iter)),
+            eval_seeds=max(1, int(eval_seeds)),
+            games_per_batch=min(evaluator.batch_size, max(1, min(256, int(decisions_per_iter)))),
+            minibatch=min(512, max(1, int(decisions_per_iter))),
+            microbatch=min(256, max(1, int(decisions_per_iter))),
+        )
+        opp_model: CompactScorerPyTorch | None = None
+        opp_meta: LoadedPackMeta | None = None
+        optimizer: torch.optim.Optimizer | None = None
+        samples: list[PPOTrajectorySample] = []
+
+        try:
+            init_ad = evaluator.adapter_path_for(opp.leader)
+            opp_model, opp_meta = build_trainable_pilot(
+                evaluator.base_pack_path,
+                init_ad,
+                evaluator.env_card_rows,
+                device=device,
+                rank=adapt_cfg.rank,
+                alpha=adapt_cfg.alpha,
+            )
+            trainable = [p for p in opp_model.parameters() if p.requires_grad]
+            if trainable and adapt_cfg.iterations > 0:
+                optimizer = torch.optim.AdamW(trainable, lr=adapt_cfg.lr, weight_decay=0.0)
+                for it in range(adapt_cfg.iterations):
+                    samples, _ = _collect_rollout(
+                        env,
+                        evaluator,
+                        opp_model,
+                        opp_meta,
+                        None,
+                        [opp_deck],
+                        [champ_as_opp],
+                        target_decisions=adapt_cfg.decisions_per_iter,
+                        games_per_batch=adapt_cfg.games_per_batch,
+                        league_prob=0.0,
+                        gamma=adapt_cfg.gamma,
+                        lam=adapt_cfg.lam,
+                        rng=rng,
+                        seed_prefix=f"{seed_prefix}-{idx}-it{it}",
+                        opponent_greedy_prob=adapt_cfg.opponent_greedy_prob,
+                        opponent_temperature=adapt_cfg.opponent_temperature,
+                        fixed_opponent_model=(champ_m, champ_meta),
+                    )
+                    if samples:
+                        for _ in range(adapt_cfg.ppo_epochs):
+                            m = ppo_update_epoch(
+                                opp_model,
+                                opp_meta,
+                                optimizer,
+                                samples,
+                                adapt_cfg,
+                                device=device,
+                                rng=rng,
+                                use_amp=use_amp,
+                            )
+                            if adapt_cfg.target_kl > 0 and m["approx_kl"] > 1.5 * adapt_cfg.target_kl:
+                                break
+                    samples.clear()
+                optimizer.zero_grad(set_to_none=True)
+                del optimizer
+                optimizer = None
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+            opp_key = opp.leader.upper()
+            had_prev = opp_key in evaluator._specialist_cache
+            prev_entry = evaluator._specialist_cache.get(opp_key)
+            evaluator._specialist_cache[opp_key] = (opp_model, opp_meta)
+            evaluator._specialist_cache.move_to_end(opp_key)
+            try:
+                after_res = evaluator.evaluate(
+                    champion,
+                    eval_seeds,
+                    eval_prefix,
+                    candidate_model=champ_m,
+                    candidate_meta=champ_meta,
+                    opponents=[opp_eval],
+                )
+            finally:
+                if had_prev and prev_entry is not None:
+                    evaluator._specialist_cache[opp_key] = prev_entry
+                    evaluator._specialist_cache.move_to_end(opp_key)
+                else:
+                    evaluator._specialist_cache.pop(opp_key, None)
+
+            after_wr = float(after_res.weighted_wr)
+            rows.append(
+                {
+                    "opponent_id": opp.id,
+                    "opponent_name": opp.name,
+                    "leader": opp.leader,
+                    "before_wr": before_wr,
+                    "after_wr": after_wr,
+                    "delta_wr": after_wr - before_wr,
+                    "games": int(after_res.total_games),
+                }
+            )
+        finally:
+            samples.clear()
+            del samples
+            if optimizer is not None:
+                optimizer.zero_grad(set_to_none=True)
+                del optimizer
+            del opp_model, opp_meta
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    return {"tested": len(rows), "rows": rows}

@@ -24,6 +24,7 @@ from .env import NativeRustEnv
 from .legality import CardCatalog, Deck, DeckValidator
 from .model import load_compact_pack, resolve_device, score_decisions_batch
 from .multi_leader import MultiLeaderOrchestrator
+from .upstream_sync import check_upstream_status, safe_sync_upstream
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EXTRA_META_PATH = REPO_ROOT / "configs" / "meta_extra.yaml"
@@ -70,6 +71,8 @@ def _build_constraints(args: argparse.Namespace) -> ConstraintsConfig:
         max_non_counters=args.max_non_counters,
         allowed_sets=_parse_upper_csv(args.allowed_sets),
         max_set_number=args.max_set_number,
+        max_unique_cards=args.max_unique_cards,
+        min_copies_per_card=args.min_copies_per_card,
     )
 
 
@@ -78,8 +81,14 @@ def _add_shared_opt_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--work-dir", required=True, help="Output/checkpoint directory (Drive path in Colab)")
     subparser.add_argument("--artifacts-dir", required=True, help="Cached engine & model directory")
     subparser.add_argument("--format", default="standard", choices=["standard", "extra"])
-    subparser.add_argument("--objective", default="weighted", choices=["weighted", "minimax_blend"])
+    subparser.add_argument(
+        "--objective",
+        default="robust_core",
+        choices=["robust_core", "weighted", "minimax_blend"],
+    )
     subparser.add_argument("--minimax-alpha", type=float, default=0.25)
+    subparser.add_argument("--cvar-k", type=int, default=3)
+    subparser.add_argument("--consistency-penalty", type=float, default=0.015)
     subparser.add_argument(
         "--search-mode",
         default="hybrid_bandit",
@@ -93,6 +102,11 @@ def _add_shared_opt_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--presets-path", default=str(DEFAULT_PRESETS_PATH))
     subparser.add_argument("--no-mirror", action="store_true")
     subparser.add_argument("--mirror-weight", type=float, default=0.12)
+    subparser.add_argument("--no-multi-variant", action="store_true")
+    subparser.add_argument("--use-compile", action="store_true")
+    subparser.add_argument("--resume-from", default=None, help="Prior run directory to deepen/seed from")
+    subparser.add_argument("--rerun-screening", action="store_true")
+    subparser.add_argument("--counter-adapt-top-k", type=int, default=0)
     subparser.add_argument("--seed", type=int, default=42)
     subparser.add_argument("--workers", type=int, default=0)
     subparser.add_argument("--batch-size", type=int, default=512)
@@ -103,6 +117,8 @@ def _add_shared_opt_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--max-set-number", type=int, default=None, help="Optional OP set cap e.g. 13")
     subparser.add_argument("--min-2k-counters", type=int, default=None)
     subparser.add_argument("--max-non-counters", type=int, default=None)
+    subparser.add_argument("--max-unique-cards", type=int, default=None)
+    subparser.add_argument("--min-copies-per-card", type=int, default=None)
 
 
 def cmd_setup(args: argparse.Namespace) -> None:
@@ -222,6 +238,13 @@ def cmd_run(args: argparse.Namespace) -> None:
         objective=args.objective,
         minimax_alpha=args.minimax_alpha,
         search_mode=args.search_mode,
+        cvar_k=args.cvar_k,
+        consistency_penalty=args.consistency_penalty,
+        multi_variant_opponents=not args.no_multi_variant,
+        use_compile=bool(args.use_compile),
+        resume_from=Path(args.resume_from).resolve() if args.resume_from else None,
+        rerun_screening_on_deepen=bool(args.rerun_screening),
+        counter_adapt_top_k=max(0, int(args.counter_adapt_top_k)),
     )
     orch = CoEvolutionOrchestrator(cfg)
     summary = orch.run()
@@ -254,10 +277,32 @@ def cmd_run_multi(args: argparse.Namespace) -> None:
         batch_size=args.batch_size,
         device=args.device,
         constraints=constraints,
+        cvar_k=args.cvar_k,
+        consistency_penalty=args.consistency_penalty,
+        multi_variant_opponents=not args.no_multi_variant,
+        use_compile=bool(args.use_compile),
+        resume_from=Path(args.resume_from).resolve() if args.resume_from else None,
+        rerun_screening_on_deepen=bool(args.rerun_screening),
+        counter_adapt_top_k=max(0, int(args.counter_adapt_top_k)),
     )
     orch = MultiLeaderOrchestrator(cfg)
     summary = orch.run()
     print(json.dumps(summary, indent=2))
+
+
+def cmd_check_upstream(args: argparse.Namespace) -> None:
+    status = check_upstream_status(Path(args.artifacts_dir).resolve())
+    print(json.dumps(status, indent=2))
+
+
+def cmd_sync_upstream(args: argparse.Namespace) -> None:
+    res = safe_sync_upstream(
+        Path(args.artifacts_dir).resolve(),
+        Path(args.open_optcg_dir).resolve(),
+        target_sha=args.target_sha,
+        target_model_release=args.target_model_release,
+    )
+    print(json.dumps(res, indent=2))
 
 
 def cmd_ui(args: argparse.Namespace) -> None:
@@ -327,6 +372,23 @@ def main(argv: list[str] | None = None) -> None:
     )
     _add_shared_opt_args(p_multi)
     p_multi.set_defaults(func=cmd_run_multi)
+
+    p_check_up = sub.add_parser(
+        "check-upstream",
+        help="Check daavoo/open-optcg for newer commits or PPO model releases",
+    )
+    p_check_up.add_argument("--artifacts-dir", required=True)
+    p_check_up.set_defaults(func=cmd_check_upstream)
+
+    p_sync_up = sub.add_parser(
+        "sync-upstream",
+        help="Patch-gate, stage-build, and atomically sync an upstream open-optcg update",
+    )
+    p_sync_up.add_argument("--artifacts-dir", required=True)
+    p_sync_up.add_argument("--open-optcg-dir", required=True)
+    p_sync_up.add_argument("--target-sha", default=None)
+    p_sync_up.add_argument("--target-model-release", default=None)
+    p_sync_up.set_defaults(func=cmd_sync_upstream)
 
     p_ui = sub.add_parser("ui", help="Launch the interactive OPTCG Deck Studio web UI")
     p_ui.add_argument("--artifacts-dir", required=True, help="Cached engine & model directory")

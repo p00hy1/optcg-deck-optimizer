@@ -54,13 +54,14 @@ def lib_filename() -> str:
     return "libopen_optcg_native.dylib" if sys.platform == "darwin" else "libopen_optcg_native.so"
 
 
-def required_artifacts(cache_dir: Path) -> list[Path]:
+def required_artifacts(cache_dir: Path, *, model_release: str | None = None) -> list[Path]:
+    release = (model_release or MODEL_RELEASE_TAG).strip()
     return [
         cache_dir / lib_filename(),
         cache_dir / "mechanics-bundle.json",
         cache_dir / "compact-assets.json",
         cache_dir / "legality-catalog.json",
-        cache_dir / "models" / MODEL_RELEASE_TAG / "scorer-model.json",
+        cache_dir / "models" / release / "scorer-model.json",
     ]
 
 
@@ -87,19 +88,24 @@ def is_cache_valid(cache_dir: Path, expected_meta: dict[str, str]) -> bool:
         expected_val = expected_meta.get(key)
         if not expected_val or meta.get(key) != expected_val:
             return False
-    return all(p.is_file() and p.stat().st_size > 0 for p in required_artifacts(cache_dir))
+    rel = expected_meta.get("modelRelease") or MODEL_RELEASE_TAG
+    return all(
+        p.is_file() and p.stat().st_size > 0
+        for p in required_artifacts(cache_dir, model_release=rel)
+    )
 
 
-def ensure_open_optcg_repo(src_dir: Path) -> None:
+def ensure_open_optcg_repo(src_dir: Path, *, target_sha: str | None = None) -> None:
+    sha = (target_sha or PINNED_SHA).strip()
     if not (src_dir / ".git").exists():
         src_dir.parent.mkdir(parents=True, exist_ok=True)
         run(["git", "clone", OPEN_OPTCG_REPO, str(src_dir)])
     head = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=src_dir, capture_output=True, text=True, check=True
     ).stdout.strip()
-    if head != PINNED_SHA:
+    if head != sha:
         run(["git", "fetch", "origin"], cwd=src_dir)
-        run(["git", "checkout", PINNED_SHA], cwd=src_dir)
+        run(["git", "checkout", sha], cwd=src_dir)
 
 
 def apply_patch_idempotent(src_dir: Path, patch_path: Path) -> None:
@@ -139,13 +145,19 @@ def download_file(url: str, dest: Path) -> None:
     os.replace(tmp, dest)
 
 
-def download_model_release(models_dir: Path) -> list[str]:
+def download_model_release(models_dir: Path, *, model_release: str | None = None) -> list[str]:
+    release_tag = (model_release or MODEL_RELEASE_TAG).strip()
+    release_api = (
+        GITHUB_RELEASE_API
+        if release_tag == MODEL_RELEASE_TAG
+        else f"https://api.github.com/repos/daavoo/open-optcg/releases/tags/{release_tag}"
+    )
     models_dir.mkdir(parents=True, exist_ok=True)
     headers = {"Accept": "application/vnd.github+json"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    resp = requests.get(GITHUB_RELEASE_API, headers=headers, timeout=60)
+    resp = requests.get(release_api, headers=headers, timeout=60)
     resp.raise_for_status()
     release = resp.json()
     downloaded: list[str] = []
@@ -162,24 +174,33 @@ def download_model_release(models_dir: Path) -> list[str]:
         download_file(asset["browser_download_url"], dest)
         downloaded.append(name)
     if "scorer-model.json" not in downloaded:
-        raise RuntimeError(f"Release {MODEL_RELEASE_TAG} did not contain scorer-model.json")
+        raise RuntimeError(f"Release {release_tag} did not contain scorer-model.json")
     return sorted(downloaded)
 
 
-def build_and_cache(cache_dir: Path, src_dir: Path, skip_build_if_cached: bool) -> dict[str, str]:
+def build_and_cache(
+    cache_dir: Path,
+    src_dir: Path,
+    skip_build_if_cached: bool,
+    *,
+    target_sha: str | None = None,
+    target_model_release: str | None = None,
+) -> dict[str, str]:
+    sha = (target_sha or PINNED_SHA).strip()
+    release_tag = (target_model_release or MODEL_RELEASE_TAG).strip()
     expected_meta = {
-        "pinnedSha": PINNED_SHA,
+        "pinnedSha": sha,
         "patchSha256": sha256_file(PATCH_PATH),
         "compactAssetsScriptSha256": sha256_file(COMPACT_ASSETS_SCRIPT),
         "catalogScriptSha256": sha256_file(CATALOG_SCRIPT),
-        "modelRelease": MODEL_RELEASE_TAG,
+        "modelRelease": release_tag,
     }
     cache_dir.mkdir(parents=True, exist_ok=True)
     if skip_build_if_cached and is_cache_valid(cache_dir, expected_meta):
         print(f"[setup] Cache hit at {cache_dir}; reusing built engine and models.", flush=True)
         return json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8"))
 
-    ensure_open_optcg_repo(src_dir)
+    ensure_open_optcg_repo(src_dir, target_sha=sha)
     apply_patch_idempotent(src_dir, PATCH_PATH)
 
     if not (src_dir / "node_modules").exists():
@@ -188,11 +209,22 @@ def build_and_cache(cache_dir: Path, src_dir: Path, skip_build_if_cached: bool) 
     dist_dir = src_dir / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
     run(["pnpm", "mechanics:export"], cwd=src_dir)
-    run(["pnpm", "exec", "tsx", str(COMPACT_ASSETS_SCRIPT), str(dist_dir / "compact-assets.json")], cwd=src_dir)
+    run(
+        ["pnpm", "exec", "tsx", str(COMPACT_ASSETS_SCRIPT), str(dist_dir / "compact-assets.json")],
+        cwd=src_dir,
+    )
     catalog_out = dist_dir / "legality-catalog.json"
     run(["pnpm", "exec", "tsx", str(CATALOG_SCRIPT), str(catalog_out)], cwd=src_dir)
     run(
-        ["cargo", "build", "--release", "--manifest-path", "rust/Cargo.toml", "-p", "open-optcg-native"],
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--manifest-path",
+            "rust/Cargo.toml",
+            "-p",
+            "open-optcg-native",
+        ],
         cwd=src_dir,
     )
 
@@ -210,8 +242,8 @@ def build_and_cache(cache_dir: Path, src_dir: Path, skip_build_if_cached: bool) 
         shutil.copy2(src, tmp)
         os.replace(tmp, cache_dir / dst_name)
 
-    models_dir = cache_dir / "models" / MODEL_RELEASE_TAG
-    assets_list = download_model_release(models_dir)
+    models_dir = cache_dir / "models" / release_tag
+    assets_list = download_model_release(models_dir, model_release=release_tag)
 
     manifest = {
         **expected_meta,

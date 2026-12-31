@@ -23,8 +23,18 @@ from .model import (
     LoadedPackMeta,
     autocast_bfloat16_enabled,
     load_compact_pack,
+    maybe_compile_model,
     score_decisions_batch,
 )
+
+
+def _resolve_variant_decks(opp: MetaOpponent, variant_split: str) -> list[dict[str, int] | None]:
+    """Select opponent decklist variants for the requested split (`train` or `blind`)."""
+    if variant_split == "blind" and opp.blind_variant_decks:
+        return list(opp.blind_variant_decks)
+    if variant_split == "train" and opp.variant_decks:
+        return list(opp.variant_decks)
+    return [opp.cards]
 
 
 @dataclass
@@ -312,6 +322,7 @@ class PairedEvaluator:
         device: torch.device,
         batch_size: int = 512,
         use_amp: bool | None = None,
+        use_compile: bool = False,
         max_gpu_specialists: int | None = None,
         on_games_delta: Callable[[int, int, int], None] | None = None,
     ) -> None:
@@ -329,6 +340,7 @@ class PairedEvaluator:
             if use_amp is None
             else autocast_bfloat16_enabled(device, bool(use_amp))
         )
+        self.use_compile = bool(use_compile)
         resolved_cap = (
             _default_max_gpu_specialists(device)
             if max_gpu_specialists is None
@@ -342,11 +354,14 @@ class PairedEvaluator:
         self.row_to_card_id: list[str] = env.card_row_to_id()
 
         # Load base model once (kept pinned outside the evictable specialist cache)
-        self.base_model, self.base_meta = load_compact_pack(
+        base_model, self.base_meta = load_compact_pack(
             self.base_pack_path,
             None,
             device=self.device,
             env_card_rows=self.env_card_rows,
+        )
+        self.base_model = maybe_compile_model(
+            base_model, self.device, use_compile=self.use_compile
         )
         self._specialist_cache: OrderedDict[str, tuple[CompactScorerPyTorch, LoadedPackMeta]] = (
             OrderedDict()
@@ -396,11 +411,15 @@ class PairedEvaluator:
         if ad is None:
             return self.base_model, self.base_meta
         self._evict_if_needed(pinned)
-        loaded = load_compact_pack(
+        loaded_model, loaded_meta = load_compact_pack(
             self.base_pack_path,
             ad,
             device=self.device,
             env_card_rows=self.env_card_rows,
+        )
+        loaded = (
+            maybe_compile_model(loaded_model, self.device, use_compile=self.use_compile),
+            loaded_meta,
         )
         self._specialist_cache[key] = loaded
         return loaded
@@ -447,6 +466,7 @@ class PairedEvaluator:
         track_cards: bool = False,
         sample: bool = False,
         rng_seed: int = 0,
+        variant_split: str = "train",
     ) -> EvalResult:
         """Evaluate `deck` against weighted opponents on balanced paired seeds."""
         results = self.evaluate_many(
@@ -461,6 +481,7 @@ class PairedEvaluator:
             track_cards=track_cards,
             sample=sample,
             rng_seed=rng_seed,
+            variant_split=variant_split,
         )
         return results[0]
 
@@ -478,6 +499,7 @@ class PairedEvaluator:
         track_cards: bool = False,
         sample: bool = False,
         rng_seed: int = 0,
+        variant_split: str = "train",
     ) -> list[EvalResult]:
         """Evaluate multiple candidate decks concurrently in one shared GPU batch loop."""
         if not decks:
@@ -528,15 +550,18 @@ class PairedEvaluator:
             seeds = seed_map.get(opp.id, [])
             if not seeds:
                 continue
-            opp_asset = (
-                Deck(leader=opp.leader, cards=opp.cards).to_deck_asset(seed_key=f"opp-{opp.id}")
-                if opp.cards
+            variants = _resolve_variant_decks(opp, variant_split)
+            opp_variant_assets = [
+                Deck(leader=opp.leader, cards=vc).to_deck_asset(seed_key=f"opp-{opp.id}-v{vi}")
+                if vc
                 else None
-            )
+                for vi, vc in enumerate(variants)
+            ]
             opp_model_key = opp.leader.upper()
             for d_idx in range(len(decks)):
                 cand_id, cand_asset = cand_assets[d_idx]
                 for s_idx, seed in enumerate(seeds):
+                    opp_asset = opp_variant_assets[s_idx % len(opp_variant_assets)]
                     for cand_seat in ("p1", "p2"):
                         spec: dict[str, Any] = {
                             "id": next_slot_id,

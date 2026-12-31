@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import torch
 import yaml
 
+from .analysis import compare_run_summaries
 from .config import (
     DEFAULT_META_PATH,
     DEFAULT_PRESETS_PATH,
@@ -33,6 +34,8 @@ from .config import (
 )
 from .legality import CardCatalog, Deck, DeckValidator
 from .live_progress import compute_deck_diff, parse_replay_timeline
+from .opponent_pool import select_leader_variants
+from .upstream_sync import check_upstream_status, safe_sync_upstream
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UI_ASSETS_DIR = Path(__file__).resolve().parent / "ui_assets"
@@ -137,6 +140,8 @@ def _parse_constraints_payload(raw: dict[str, Any] | None) -> ConstraintsConfig:
         max_set_number=_opt_pos_int(raw.get("max_set_number")),
         min_2k_counters=_opt_pos_int(raw.get("min_2k_counters")),
         max_non_counters=_opt_pos_int(raw.get("max_non_counters")),
+        max_unique_cards=_opt_pos_int(raw.get("max_unique_cards")),
+        min_copies_per_card=_opt_pos_int(raw.get("min_copies_per_card")),
     ).normalized()
 
 
@@ -176,8 +181,8 @@ class RunManager:
         if fmt not in ("standard", "extra"):
             raise ValueError(f"Unsupported format: {fmt}")
 
-        objective = str(payload.get("objective") or "weighted").strip().lower()
-        if objective not in ("weighted", "minimax_blend"):
+        objective = str(payload.get("objective") or "robust_core").strip().lower()
+        if objective not in ("weighted", "minimax_blend", "robust_core"):
             raise ValueError(f"Unsupported objective: {objective}")
 
         search_mode = str(payload.get("search_mode") or "hybrid_bandit").strip().lower()
@@ -185,11 +190,23 @@ class RunManager:
             raise ValueError(f"Unsupported search_mode: {search_mode}")
 
         minimax_alpha = max(0.0, min(1.0, float(payload.get("minimax_alpha", 0.25))))
+        cvar_k = max(1, int(payload.get("cvar_k", 3)))
+        consistency_penalty = max(0.0, float(payload.get("consistency_penalty", 0.015)))
         mirror_weight = max(0.0, min(0.5, float(payload.get("mirror_weight", 0.12))))
         include_mirror = bool(payload.get("include_mirror", True))
         seed = int(payload.get("seed", 42))
         batch_size = max(8, int(payload.get("batch_size", 512)))
         dynamic_meta_rounds = max(1, int(payload.get("dynamic_meta_rounds", 1)))
+        counter_adapt_top_k = max(0, int(payload.get("counter_adapt_top_k") or 0))
+        resume_from_run = str(payload.get("resume_from_run") or "").strip()
+
+        resume_path: Path | None = None
+        if resume_from_run:
+            if not _is_safe_run_name(resume_from_run):
+                raise ValueError("Invalid resume_from_run name.")
+            resume_path = _safe_child_path(self.runs_dir, resume_from_run)
+            if resume_path is None or not resume_path.is_dir():
+                raise ValueError(f"resume_from_run directory not found: {resume_from_run}")
 
         cmd = [sys.executable, "-u", "-m", "optcg_opt.cli"]
         if mode == "multi":
@@ -233,7 +250,24 @@ class RunManager:
                     "weight": weight,
                 }
                 if isinstance(item.get("cards"), dict) and item["cards"]:
-                    entry["cards"] = {str(k).upper(): int(v) for k, v in item["cards"].items() if int(v) > 0}
+                    cards_clean = {str(k).upper(): int(v) for k, v in item["cards"].items() if int(v) > 0}
+                    if cards_clean:
+                        entry["cards"] = cards_clean
+                for v_key in ("variant_decks", "blind_variant_decks"):
+                    raw_variants = item.get(v_key)
+                    if isinstance(raw_variants, list) and raw_variants:
+                        clean_variants = []
+                        for vd in raw_variants:
+                            if isinstance(vd, dict):
+                                vd_clean = {str(k).upper(): int(v) for k, v in vd.items() if int(v) > 0}
+                                if vd_clean:
+                                    clean_variants.append(vd_clean)
+                        if clean_variants:
+                            entry[v_key] = clean_variants
+                for l_key in ("variant_labels", "blind_variant_labels"):
+                    raw_labels = item.get(l_key)
+                    if isinstance(raw_labels, list) and raw_labels:
+                        entry[l_key] = [str(lbl) for lbl in raw_labels]
                 cleaned.append(entry)
             if cleaned:
                 work_dir.mkdir(parents=True, exist_ok=True)
@@ -252,6 +286,10 @@ class RunManager:
             objective,
             "--minimax-alpha",
             str(minimax_alpha),
+            "--cvar-k",
+            str(cvar_k),
+            "--consistency-penalty",
+            str(consistency_penalty),
             "--search-mode",
             search_mode,
             "--work-dir",
@@ -271,6 +309,16 @@ class RunManager:
             cmd += ["--meta-config", str(meta_path)]
         if not include_mirror:
             cmd.append("--no-mirror")
+        if payload.get("multi_variant_opponents") is False:
+            cmd.append("--no-multi-variant")
+        if bool(payload.get("use_compile", False)):
+            cmd.append("--use-compile")
+        if bool(payload.get("rerun_screening", False)):
+            cmd.append("--rerun-screening")
+        if counter_adapt_top_k > 0:
+            cmd += ["--counter-adapt-top-k", str(counter_adapt_top_k)]
+        if resume_path is not None:
+            cmd += ["--resume-from", str(resume_path)]
 
         constraints = _parse_constraints_payload(payload.get("constraints"))
         if constraints.locked_cards:
@@ -285,6 +333,10 @@ class RunManager:
             cmd += ["--min-2k-counters", str(constraints.min_2k_counters)]
         if constraints.max_non_counters is not None:
             cmd += ["--max-non-counters", str(constraints.max_non_counters)]
+        if constraints.max_unique_cards is not None and constraints.max_unique_cards > 0:
+            cmd += ["--max-unique-cards", str(constraints.max_unique_cards)]
+        if constraints.min_copies_per_card is not None and constraints.min_copies_per_card > 1:
+            cmd += ["--min-copies-per-card", str(constraints.min_copies_per_card)]
 
         return cmd, mode
 
@@ -576,6 +628,78 @@ class RunManager:
         return snap
 
 
+class UpstreamSyncManager:
+    """Thread-safe background manager for at most one active upstream sync."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] = {
+            "status": "idle",
+            "result": None,
+            "started_at": None,
+            "ended_at": None,
+            "error": None,
+        }
+
+    def start(
+        self,
+        artifacts_dir: Path,
+        open_optcg_dir: Path,
+        *,
+        target_sha: str | None = None,
+        target_model_release: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._state["status"] == "running":
+                raise RuntimeError("Upstream sync is already in progress.")
+            self._state = {
+                "status": "running",
+                "result": None,
+                "started_at": time.time(),
+                "ended_at": None,
+                "error": None,
+            }
+            snap = dict(self._state)
+
+        def _worker() -> None:
+            try:
+                res = safe_sync_upstream(
+                    artifacts_dir,
+                    open_optcg_dir,
+                    target_sha=target_sha,
+                    target_model_release=target_model_release,
+                )
+                with self._lock:
+                    self._state["result"] = res
+                    self._state["ended_at"] = time.time()
+                    if res.get("ok"):
+                        self._state["status"] = "succeeded"
+                        self._state["error"] = None
+                    else:
+                        self._state["status"] = "failed"
+                        self._state["error"] = str(res.get("error") or "Upstream sync failed.")
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                KeyError,
+                subprocess.SubprocessError,
+            ) as exc:  # pragma: no cover - defensive guard
+                with self._lock:
+                    self._state["status"] = "failed"
+                    self._state["error"] = str(exc)
+                    self._state["result"] = {"ok": False, "error": str(exc), "rolled_back": True}
+                    self._state["ended_at"] = time.time()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return snap
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+
 class UIContext:
     """Shared state and cached read-only catalog for the UI HTTP server."""
 
@@ -598,7 +722,14 @@ class UIContext:
         self.assets_decks: dict[str, Any] = raw_decks if isinstance(raw_decks, dict) else {}
         self.models_dir = self.artifacts_dir / "models" / "model-v74-ppo"
         self.run_manager = RunManager(self.artifacts_dir, self.runs_dir)
+        self.upstream_sync = UpstreamSyncManager()
         self._run_cmd_factory = run_cmd_factory
+
+    def has_specialist(self, leader_id: str) -> bool:
+        lid = leader_id.strip().lower()
+        if not lid:
+            return False
+        return (self.models_dir / f"scorer-adapter-{lid}.json").is_file()
 
     def _enrich_leading_deck(self, ld: dict[str, Any]) -> dict[str, Any]:
         leader = str(ld.get("leader") or "").upper()
@@ -726,8 +857,16 @@ class UIContext:
             if not path.is_file():
                 return []
             raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            return list(raw.get("opponents") or [])
+            out: list[dict[str, Any]] = []
+            for entry in raw.get("opponents") or []:
+                if not isinstance(entry, dict):
+                    continue
+                item = dict(entry)
+                item["hasSpecialist"] = self.has_specialist(str(item.get("leader") or ""))
+                out.append(item)
+            return out
 
+        manifest = _load_json_safe(self.artifacts_dir / "manifest.json") or {}
         presets_raw = yaml.safe_load(DEFAULT_PRESETS_PATH.read_text(encoding="utf-8")) or {}
         cuda_ok = torch.cuda.is_available()
         gpu_name = torch.cuda.get_device_name(0) if cuda_ok else "CPU"
@@ -739,9 +878,68 @@ class UIContext:
             },
             "presets": presets_raw.get("presets", {}),
             "device": {"cuda": cuda_ok, "name": gpu_name},
+            "upstream": {
+                "current_sha": str(manifest["pinnedSha"]) if manifest.get("pinnedSha") else None,
+                "current_model_release": str(manifest["modelRelease"]) if manifest.get("modelRelease") else None,
+            },
             "runsDir": str(self.runs_dir),
             "artifactsDir": str(self.artifacts_dir),
         }
+
+    def opponent_variants_payload(self, leader_id: str, fmt: str = "standard") -> dict[str, Any]:
+        leader = leader_id.strip().upper()
+        if not leader or not _SAFE_LEADER_RE.match(leader):
+            raise ValueError(f"Invalid leader ID: {leader_id}")
+        fmt_norm = fmt.strip().lower()
+        if fmt_norm not in ("standard", "extra"):
+            raise ValueError(f"Unsupported format: {fmt}")
+        data = select_leader_variants(self.catalog, leader)
+        data["format"] = fmt_norm
+        data["has_specialist"] = self.has_specialist(leader)
+        return data
+
+    def parse_opponent_deck_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            raise ValueError("Deck text must not be empty.")
+        fmt_norm = str(payload.get("format") or payload.get("format_name") or "standard").strip().lower()
+        if fmt_norm not in ("standard", "extra"):
+            raise ValueError(f"Unsupported format: {fmt_norm}")
+        deck = Deck.from_sim_text(text)
+        validator = DeckValidator(self.catalog, format_name=fmt_norm)
+        errors = validator.validate(deck)
+        leader_info = self.catalog.cards.get(deck.leader)
+        return {
+            "valid": len(errors) == 0,
+            "errors": errors,
+            "leader": deck.leader,
+            "leader_name": leader_info.name if leader_info is not None else deck.leader,
+            "cards": dict(deck.cards),
+            "total_cards": deck.total_cards(),
+            "has_specialist": self.has_specialist(deck.leader),
+        }
+
+    def _load_run_summary_for_compare(self, run_name: str) -> dict[str, Any] | None:
+        run_dir = _safe_child_path(self.runs_dir, run_name)
+        if run_dir is None or not run_dir.is_dir():
+            return None
+        for rel in (("reports", "summary.json"), ("checkpoints", "final_summary.json")):
+            data = _load_json_safe(run_dir.joinpath(*rel))
+            if data is not None:
+                return data
+        return None
+
+    def compare_runs_payload(self, run_a: str, run_b: str) -> dict[str, Any] | None:
+        if not _is_safe_run_name(run_a) or not _is_safe_run_name(run_b):
+            raise ValueError("Invalid run name.")
+        sum_a = self._load_run_summary_for_compare(run_a)
+        sum_b = self._load_run_summary_for_compare(run_b)
+        if sum_a is None or sum_b is None:
+            return None
+        res = compare_run_summaries(sum_a, sum_b, self.catalog)
+        res["run_a"] = run_a
+        res["run_b"] = run_b
+        return res
 
     def pool_payload(
         self,
@@ -972,12 +1170,49 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
+            if path == "/api/opponents/variants":
+                leader = (qs.get("leader") or [""])[0]
+                fmt = (qs.get("format") or ["standard"])[0]
+                if not leader:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing leader query param."})
+                    return
+                try:
+                    self._send_json(HTTPStatus.OK, ctx.opponent_variants_payload(leader, fmt))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/upstream/status":
+                self._send_json(HTTPStatus.OK, check_upstream_status(ctx.artifacts_dir))
+                return
+
+            if path == "/api/upstream/sync-status":
+                self._send_json(HTTPStatus.OK, ctx.upstream_sync.status())
+                return
+
             if path == "/api/runs/status":
                 self._send_json(HTTPStatus.OK, ctx.run_status_payload())
                 return
 
             if path == "/api/runs/list":
                 self._send_json(HTTPStatus.OK, {"runs": ctx.list_runs_payload()})
+                return
+
+            if path == "/api/runs/compare":
+                run_a = (qs.get("run_a") or [""])[0].strip()
+                run_b = (qs.get("run_b") or [""])[0].strip()
+                if not run_a or not run_b:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing run_a or run_b query param."})
+                    return
+                try:
+                    cmp_data = ctx.compare_runs_payload(run_a, run_b)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                if cmp_data is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "One or both run summaries were not found."})
+                    return
+                self._send_json(HTTPStatus.OK, cmp_data)
                 return
 
             # /api/runs/<run_name>/summary | /dashboard | /replays/<file> | /live-replays/<file> | /replay-timeline
@@ -1091,6 +1326,32 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, ctx.validate_deck_payload(body))
                 except (ValueError, TypeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/opponents/parse-deck":
+                try:
+                    self._send_json(HTTPStatus.OK, ctx.parse_opponent_deck_payload(body))
+                except (ValueError, TypeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/upstream/sync":
+                raw_sha = body.get("target_sha")
+                raw_rel = body.get("target_model_release")
+                target_sha = str(raw_sha).strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+                target_rel = str(raw_rel).strip() if isinstance(raw_rel, str) and raw_rel.strip() else None
+                try:
+                    st = ctx.upstream_sync.start(
+                        ctx.artifacts_dir,
+                        REPO_ROOT / ".cache" / "open-optcg",
+                        target_sha=target_sha,
+                        target_model_release=target_rel,
+                    )
+                    self._send_json(HTTPStatus.ACCEPTED, st)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return
 
             if path == "/api/runs/start":

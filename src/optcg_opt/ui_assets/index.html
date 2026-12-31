@@ -23,11 +23,37 @@
       <button type="button" class="tab-btn" id="tab-btn-results" data-tab="results">結果與報表</button>
     </nav>
     <div class="topbar-actions">
+      <span class="chip mono hidden" id="upstream-badge" title="本地引擎與模型版本"></span>
+      <button type="button" class="btn-ghost" id="btn-upstream-check" title="檢查上游 daavoo/open-optcg 更新">檢查上游更新</button>
       <button type="button" class="btn-ghost" id="btn-theme-toggle" title="切換亮色 / 暗色主題">暗色</button>
     </div>
   </header>
 
   <main class="container">
+    <section class="card upstream-panel hidden" id="upstream-panel" aria-label="上游引擎更新">
+      <div class="card-head">
+        <div>
+          <h2>上游引擎更新狀態 (<span class="mono">daavoo/open-optcg</span>)</h2>
+          <p class="muted" id="upstream-message">點擊「檢查上游更新」查詢 GitHub 最新 commit 與 PPO 模型版本。</p>
+        </div>
+        <button type="button" class="btn-ghost" id="btn-upstream-close">收起</button>
+      </div>
+      <div class="upstream-grid">
+        <div class="upstream-stat">
+          <div class="kpi-label">本地環境</div>
+          <div class="mono upstream-val" id="upstream-local-info">—</div>
+        </div>
+        <div class="upstream-stat">
+          <div class="kpi-label">GitHub 最新</div>
+          <div class="mono upstream-val" id="upstream-remote-info">—</div>
+        </div>
+      </div>
+      <div class="action-bar">
+        <span class="muted mono" id="upstream-sync-status-line">尚未執行同步</span>
+        <button type="button" class="btn-primary" id="btn-upstream-sync" disabled>安全同步 (隔離試套 Patch)</button>
+      </div>
+    </section>
+
     <!-- TAB 1: CONFIG & LAUNCH -->
     <section class="tab-panel active" id="panel-config" aria-labelledby="tab-btn-config">
       <div class="split-grid">
@@ -38,6 +64,18 @@
               <button type="button" class="seg-btn active" id="mode-single" data-mode="single">單領航</button>
               <button type="button" class="seg-btn" id="mode-multi" data-mode="multi">多領航動態 Meta</button>
             </div>
+          </div>
+
+          <div class="deepen-banner hidden" id="deepen-banner">
+            <div class="deepen-banner-info">
+              <div class="deepen-title">接力深化模式：<span class="mono" id="deepen-run-label"></span></div>
+              <p class="muted">將繼承此實驗的 Champion 牌表與 Stage-2 LoRA 駕駛員繼續訓練。</p>
+              <label class="checkbox-label" style="margin-top:6px">
+                <input type="checkbox" id="chk-rerun-screening" />
+                <span>同時用新駕駛員重跑 Stage 1 全卡池快篩</span>
+              </label>
+            </div>
+            <button type="button" class="btn-ghost" id="btn-cancel-deepen">取消接力</button>
           </div>
 
           <div class="field-group" id="single-leader-box">
@@ -96,12 +134,13 @@
             <div class="field">
               <label for="select-objective">優化目標</label>
               <select id="select-objective">
+                <option value="robust_core" selected>穩健核心防 Tech (CVaR + 一致性)</option>
                 <option value="weighted">Meta 加權勝率最高</option>
                 <option value="minimax_blend">Minimax 穩健保底混合</option>
               </select>
             </div>
             <div class="field" id="alpha-field">
-              <label for="input-alpha">Minimax 權重 α：<span class="mono" id="val-alpha">0.25</span></label>
+              <label for="input-alpha"><span id="label-alpha-title">CVaR 尾端權重 α：</span><span class="mono" id="val-alpha">0.25</span></label>
               <input type="range" id="input-alpha" min="0" max="1" step="0.05" value="0.25" />
             </div>
           </div>
@@ -132,7 +171,7 @@
               <input type="number" id="input-max-set" min="0" max="99" value="0" placeholder="0 = 不限制" />
             </div>
           </div>
-          <div class="field-row-2">
+          <div class="field-row-3">
             <div class="field">
               <label for="input-min-2k">2000 反擊下限 (選配)</label>
               <input type="number" id="input-min-2k" min="0" max="50" value="0" placeholder="0 = 官方規則" />
@@ -141,6 +180,30 @@
               <label for="input-max-nonctr">無反擊卡上限 (選配)</label>
               <input type="number" id="input-max-nonctr" min="0" max="50" value="0" placeholder="0 = 官方規則" />
             </div>
+            <div class="field">
+              <label for="input-max-unique">卡種數上限 (選配)</label>
+              <input type="number" id="input-max-unique" min="0" max="50" value="0" placeholder="0 = 不限制 (例如 15)" />
+            </div>
+          </div>
+          <div class="divider"></div>
+          <div class="v2-section-label">核心一致性與 v2 引擎</div>
+          <div class="v2-toggle-grid">
+            <label class="checkbox-label">
+              <input type="checkbox" id="chk-ban-one-ofs" />
+              <span>禁止 1 張散卡 (最低 2 張)</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="chk-multi-variant" checked />
+              <span>多變體輪打＋未見盲測</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="chk-use-compile" />
+              <span>CUDA Compile 加速 (L4/A100)</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="chk-counter-adapt" />
+              <span>Top-3 對手反制壓力測試</span>
+            </label>
           </div>
         </div>
 
@@ -164,6 +227,29 @@
             <div class="meta-add-row">
               <select id="select-add-meta-opp" aria-label="新增對手領航"></select>
               <button type="button" class="btn-secondary" id="btn-add-meta-opp">+ 新增對手</button>
+            </div>
+            <div class="custom-opp-toggle-row">
+              <button type="button" class="btn-ghost" id="btn-toggle-custom-opp">+ 貼入自訂對手牌表</button>
+            </div>
+            <div class="custom-opp-box hidden" id="custom-opp-box">
+              <div class="field-row-2">
+                <div class="field">
+                  <label for="custom-opp-name">自訂對手名稱 (選填)</label>
+                  <input type="text" id="custom-opp-name" placeholder="例如：本地冠軍紅黑薩波" />
+                </div>
+                <div class="field">
+                  <label for="custom-opp-weight">權重</label>
+                  <input type="number" id="custom-opp-weight" min="0.01" max="0.50" step="0.01" value="0.08" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="custom-opp-textarea">貼上 OPTCGSim 文字牌表</label>
+                <textarea id="custom-opp-textarea" rows="5" placeholder="1xOP09-042&#10;4xOP09-043&#10;..."></textarea>
+              </div>
+              <div class="action-bar">
+                <span class="muted" id="custom-opp-status">將透過合法性驗證器檢查 50 張規則。</span>
+                <button type="button" class="btn-primary" id="btn-parse-add-opp">解析並加入對手</button>
+              </div>
             </div>
           </div>
 
@@ -408,10 +494,44 @@
             <button type="button" class="btn-secondary" id="btn-refresh-runs">重新整理</button>
           </div>
           <div class="toolbar-buttons">
+            <button type="button" class="btn-primary" id="btn-deepen-run" disabled>以此結果繼續深化 →</button>
             <label class="btn-secondary file-btn" for="input-load-summary-file">匯入 summary.json</label>
             <input type="file" id="input-load-summary-file" accept=".json,application/json" hidden />
             <a class="btn-primary hidden" id="link-open-dashboard" target="_blank" rel="noopener noreferrer">開啟完整離線儀表板</a>
           </div>
+        </div>
+        <div class="compare-bar">
+          <label for="select-compare-run">並排對比</label>
+          <select id="select-compare-run" aria-label="選擇對比實驗"></select>
+          <button type="button" class="btn-secondary" id="btn-compare-runs">比較 A vs B</button>
+          <button type="button" class="btn-ghost hidden" id="btn-close-compare">收起對比</button>
+        </div>
+      </div>
+
+      <div class="card hidden" id="results-compare-card">
+        <div class="card-head">
+          <div>
+            <h2>實驗並排對比：<span class="mono" id="compare-title-text">—</span></h2>
+            <p class="muted" id="compare-subtitle-text">差異計算方向為 B − A（目前選擇為 B，對比選擇為 A）</p>
+          </div>
+        </div>
+        <div class="kpi-strip" id="compare-kpi-strip"></div>
+        <div class="compare-diff-section">
+          <h3>50 張牌表差異 (B 相對 A)</h3>
+          <div class="chip-list" id="compare-diff-chips"></div>
+        </div>
+        <div class="table-wrap compact" style="margin-top:12px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>對手</th>
+                <th class="num">A 勝率</th>
+                <th class="num">B 勝率</th>
+                <th class="num">ΔWR (B−A)</th>
+              </tr>
+            </thead>
+            <tbody id="compare-matchup-tbody"></tbody>
+          </table>
         </div>
       </div>
 
@@ -439,6 +559,46 @@
           </div>
         </div>
 
+        <div class="card hidden" id="res-opp-audit-card">
+          <div class="card-head">
+            <h3>對手強度體檢</h3>
+            <span class="chip" id="res-opp-audit-badge">—</span>
+          </div>
+          <div class="table-wrap compact" id="res-opp-audit-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>對手</th>
+                  <th class="num">權重</th>
+                  <th>AI 等級</th>
+                  <th class="num">人類基準 WR</th>
+                  <th class="num">冠軍 WR</th>
+                  <th class="num">局數</th>
+                  <th>診斷</th>
+                </tr>
+              </thead>
+              <tbody id="res-opp-audit-tbody"></tbody>
+            </table>
+          </div>
+          <div class="hidden" id="res-counter-adapt-wrap" style="margin-top:16px">
+            <h3>Top-K 對手反制壓力測試 (Counter-Adaptation)</h3>
+            <div class="table-wrap compact">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>對手</th>
+                    <th class="num">反制前 WR</th>
+                    <th class="num">反制後 WR</th>
+                    <th class="num">ΔWR</th>
+                    <th class="num">局數</th>
+                  </tr>
+                </thead>
+                <tbody id="res-counter-adapt-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
         <div class="card" id="res-matchup-card">
           <h3>對局勝率矩陣 (點擊表頭排序)</h3>
           <div class="table-wrap">
@@ -461,7 +621,15 @@
         <div class="card" id="res-attr-card">
           <div class="card-head">
             <h3>單卡效益歸因分析</h3>
-            <input type="search" id="res-attr-search" placeholder="搜尋卡號 / 名稱..." />
+            <div class="toolbar-buttons">
+              <div class="segmented" id="res-attr-role-filters" role="group" aria-label="篩選卡牌角色">
+                <button type="button" class="seg-btn role-filter-btn active" data-role="all">全部</button>
+                <button type="button" class="seg-btn role-filter-btn" data-role="core">核心</button>
+                <button type="button" class="seg-btn role-filter-btn" data-role="tech">Tech</button>
+                <button type="button" class="seg-btn role-filter-btn" data-role="weak">可優化</button>
+              </div>
+              <input type="search" id="res-attr-search" placeholder="搜尋卡號 / 名稱..." style="width:185px" />
+            </div>
           </div>
           <div class="table-wrap">
             <table class="data-table sortable" id="res-attr-table">
@@ -470,8 +638,10 @@
                   <th data-sort="card_id">卡號</th>
                   <th data-sort="name">名稱</th>
                   <th class="num" data-sort="copies">張數</th>
+                  <th data-sort="role">角色診斷</th>
                   <th class="num" data-sort="ablation_delta_wr">移除 ΔWR</th>
                   <th class="num" data-sort="ablation_z">z</th>
+                  <th data-sort="top_matchup_delta">最強單一對局</th>
                   <th class="num" data-sort="opening_wr">起手 WR</th>
                   <th class="num" data-sort="drawn_wr">抽到 WR</th>
                   <th class="num" data-sort="played_wr">打出 WR</th>

@@ -16,6 +16,9 @@ def compute_objective_score(
     result: EvalResult,
     objective: str = "weighted",
     minimax_alpha: float = 0.25,
+    *,
+    cvar_k: int = 3,
+    consistency_penalty: float = 0.015,
 ) -> float:
     """Compute scalar optimization score from an EvalResult.
 
@@ -23,6 +26,10 @@ def compute_objective_score(
       - ``"weighted"``: returns ``result.weighted_wr``.
       - ``"minimax_blend"``: returns ``(1 - alpha) * weighted_wr + alpha * min_matchup_wr``
         computed over matchups with ``games > 0`` (``alpha`` clamped to ``[0.0, 1.0]``).
+      - ``"robust_core"``: returns ``(1 - alpha) * weighted_wr + alpha * cvar_wr - penalty``,
+        where ``cvar_wr`` averages the worst ``cvar_k`` non-mirror matchups with ``games > 0``
+        (falling back to all played matchups) and ``penalty`` softly discourages excessive
+        1-ofs, 2-ofs, and high unique card counts, capped at ``consistency_penalty``.
     """
     obj = objective.strip().lower()
     if obj == "weighted":
@@ -34,7 +41,31 @@ def compute_objective_score(
             return float(result.weighted_wr)
         min_wr = min(played_wrs)
         return (1.0 - alpha) * float(result.weighted_wr) + alpha * float(min_wr)
-    raise ValueError(f"Unknown objective {objective!r}; expected 'weighted' or 'minimax_blend'.")
+    if obj == "robust_core":
+        alpha = max(0.0, min(1.0, float(minimax_alpha)))
+        non_mirror_wrs = [
+            m.win_rate for m in result.per_matchup if m.games > 0 and not m.is_mirror
+        ]
+        played_wrs = (
+            non_mirror_wrs
+            if non_mirror_wrs
+            else [m.win_rate for m in result.per_matchup if m.games > 0]
+        )
+        if played_wrs:
+            played_wrs.sort()
+            k = max(1, min(int(cvar_k), len(played_wrs)))
+            cvar_wr = sum(played_wrs[:k]) / k
+        else:
+            cvar_wr = float(result.weighted_wr)
+        n_one_ofs = sum(1 for q in result.deck.cards.values() if q == 1)
+        n_two_ofs = sum(1 for q in result.deck.cards.values() if q == 2)
+        extra_unique = max(0, len(result.deck.cards) - 14)
+        raw_pen = 0.004 * n_one_ofs + 0.001 * n_two_ofs + 0.0015 * extra_unique
+        penalty = min(max(0.0, float(consistency_penalty)), raw_pen)
+        return (1.0 - alpha) * float(result.weighted_wr) + alpha * float(cvar_wr) - penalty
+    raise ValueError(
+        f"Unknown objective {objective!r}; expected 'weighted', 'minimax_blend', or 'robust_core'."
+    )
 
 
 def _build_probe_deck(
@@ -60,7 +91,11 @@ def _build_probe_deck(
             counts.pop(card.card_number, None)
         else:
             counts[card.card_number] = drop_to
-        probe = validator.repair(anchor.leader, counts, rng, pool=pool)
+        fill_pool = [c for c in pool if c.card_number != card.card_number]
+        try:
+            probe = validator.repair(anchor.leader, counts, rng, pool=fill_pool)
+        except RuntimeError:
+            probe = validator.repair(anchor.leader, counts, rng, pool=pool)
         return probe, True
 
     partners = validator.banned_partner_map().get(card.card_number, set())
@@ -304,6 +339,8 @@ def map_elites_select(
     *,
     objective: str = "weighted",
     minimax_alpha: float = 0.25,
+    cvar_k: int = 3,
+    consistency_penalty: float = 0.015,
 ) -> list[Deck]:
     """Select top global elites plus best decks from distinct behavioral niches.
 
@@ -321,7 +358,13 @@ def map_elites_select(
         if fp in seen_fps:
             continue
         seen_fps.add(fp)
-        score = compute_objective_score(res, objective=objective, minimax_alpha=minimax_alpha)
+        score = compute_objective_score(
+            res,
+            objective=objective,
+            minimax_alpha=minimax_alpha,
+            cvar_k=cvar_k,
+            consistency_penalty=consistency_penalty,
+        )
         scored.append((score, idx, deck))
 
     scored.sort(key=lambda item: (-item[0], item[1]))
@@ -486,6 +529,35 @@ def synergy_package_mutate(
         for t in c.types:
             if t in trait_weights:
                 eligible_by_trait.setdefault(t, []).append(c)
+
+    # 0. ~25% of package mutations draw high-scoring or unexplored off-trait sleepers.
+    off_trait_all = [c for c in eligible_all if not any(t in trait_weights for t in c.types)]
+    if off_trait_all and rng.random() < 0.25:
+        off_new_pkg = [
+            c
+            for c in off_trait_all
+            if counts.get(c.card_number, 0) == 0 and c.copy_limit >= 2
+        ]
+        off_pkg = [
+            c for c in off_trait_all if c.copy_limit - counts.get(c.card_number, 0) >= 2
+        ]
+        off_cands = off_new_pkg or off_pkg or off_trait_all
+        cw = [max(0.05, float(card_weights.get(c.card_number, 0.5))) for c in off_cands]
+        for _attempt in range(min(6, len(off_cands) * 2)):
+            cand = rng.choices(off_cands, weights=cw, k=1)[0]
+            room = cand.copy_limit - counts.get(cand.card_number, 0)
+            pkg_qty = rng.randint(2, min(4, room)) if room >= 2 else 1
+            mutated = _attempt_package_drop_and_add(
+                deck.leader,
+                counts,
+                cand,
+                pkg_qty,
+                validator,
+                rng,
+                prefer_drop_trait=None,
+            )
+            if mutated is not None:
+                return mutated
 
     # 1. Try 2–4 copy trait-package swap across weighted traits.
     viable_traits = [

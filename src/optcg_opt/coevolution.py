@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -10,6 +12,7 @@ from typing import Any
 from .advanced_search import bandit_screen_full_pool
 from .analysis import (
     AblationAnalyzer,
+    build_opponent_strength_audit,
     human_vs_champion_diff,
     merge_card_attribution,
     paired_difference,
@@ -20,7 +23,8 @@ from .evaluator import PairedEvaluator
 from .legality import CardCatalog, Deck, DeckValidator
 from .live_progress import LiveProgressTracker
 from .model import load_compact_pack, resolve_device
-from .ppo_lora import train_ppo_lora_pilot
+from .opponent_pool import enrich_meta_opponents_with_variants
+from .ppo_lora import run_counter_adaptation_stress_test, train_ppo_lora_pilot
 from .reporting import generate_all_reports
 from .search import (
     atomic_write_json,
@@ -180,6 +184,78 @@ def _eval_summary_dict(res: Any) -> dict[str, Any]:
     }
 
 
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _valid_deck_dict(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    leader = raw.get("leader")
+    cards = raw.get("cards")
+    if not leader or not isinstance(cards, dict):
+        return None
+    return {"leader": str(leader), "cards": {str(k): int(v) for k, v in cards.items() if int(v) > 0}}
+
+
+def _load_seed_from_run(
+    src_ckpt: Path,
+) -> tuple[
+    list[dict[str, Any]],
+    dict[str, Any] | None,
+    float,
+    float,
+    list[dict[str, Any]],
+    list[dict[str, Any]] | None,
+]:
+    """Load seed elites and metadata from latest stage3_ga_c*, else stage1_ga, else polish."""
+    s3_candidates: list[tuple[int, Path]] = []
+    for p in src_ckpt.glob("stage3_ga_c*.json"):
+        idx = _cycle_index_from_name(p.name)
+        if idx is not None:
+            s3_candidates.append((idx, p))
+    s3_candidates.sort(key=lambda pair: pair[0], reverse=True)
+
+    candidate_paths = [p for _, p in s3_candidates]
+    candidate_paths.append(src_ckpt / "stage1_ga.json")
+
+    for path in candidate_paths:
+        data = _load_json_if_exists(path)
+        if not isinstance(data, dict):
+            continue
+        elites = [
+            d
+            for raw in (data.get("elites") or [])
+            if (d := _valid_deck_dict(raw)) is not None
+        ]
+        best_deck = _valid_deck_dict(data.get("best_deck"))
+        if not elites and best_deck is not None:
+            elites = [best_deck]
+        if best_deck is None and elites:
+            best_deck = elites[0]
+        if elites:
+            best_wr = float(data.get("best_wr", -1.0))
+            best_score = float(data.get("best_score", best_wr))
+            history = list(data.get("history") or [])
+            best_pm = (
+                list(data["best_per_matchup"])
+                if isinstance(data.get("best_per_matchup"), list)
+                else None
+            )
+            return elites, best_deck, best_wr, best_score, history, best_pm
+
+    polish_data = _load_json_if_exists(src_ckpt / "polish.json")
+    if isinstance(polish_data, dict):
+        champ = _valid_deck_dict(polish_data.get("champion"))
+        if champ is not None:
+            return [champ], champ, -1.0, -1.0, [], None
+
+    return [], None, -1.0, -1.0, [], None
+
+
 class CoEvolutionOrchestrator:
     """Runs the full crash-resilient co-evolution pipeline with atomic Drive checkpoints."""
 
@@ -216,6 +292,13 @@ class CoEvolutionOrchestrator:
             cfg.mirror_weight,
             mirror_cards,
         )
+        if cfg.multi_variant_opponents:
+            self.effective_meta = enrich_meta_opponents_with_variants(
+                self.effective_meta,
+                self.catalog,
+                train_k=cfg.train_variants_per_opp,
+                blind_k=cfg.blind_variants_per_opp,
+            )
         self.device = resolve_device(cfg.device)
         self.base_pack_path = self.artifacts_dir / "models" / cfg.model_release / "scorer-model.json"
         self.adapters_dir = self.artifacts_dir / "models" / cfg.model_release
@@ -236,12 +319,87 @@ class CoEvolutionOrchestrator:
             "format_name": self.cfg.format_name,
             "objective": self.cfg.objective,
             "minimax_alpha": self.cfg.minimax_alpha,
+            "cvar_k": self.cfg.cvar_k,
+            "consistency_penalty": self.cfg.consistency_penalty,
+            "multi_variant_opponents": self.cfg.multi_variant_opponents,
+            "use_compile": self.cfg.use_compile,
             "search_mode": self.cfg.search_mode,
             "constraints": asdict(self.cfg.constraints.normalized()),
             "history": [],
             "ppo_cycles": [],
             "promoted_adapter_path": None,
         }
+
+        # --- Cross-run one-click deepening from a prior run directory ---
+        inherited_initial_decks: list[Deck] | None = None
+        if (
+            self.cfg.resume_from is not None
+            and Path(self.cfg.resume_from).is_dir()
+            and not (self.ckpt_dir / "stage1_ga.json").exists()
+            and not state.get("seeded_from")
+        ):
+            src_root = Path(self.cfg.resume_from)
+            src_ckpt = src_root if src_root.name == "checkpoints" else src_root / "checkpoints"
+            if src_ckpt.is_dir():
+                src_state = _load_json_if_exists(src_ckpt / "pipeline_state.json") or _load_json_if_exists(
+                    src_ckpt / "state.json"
+                )
+                inherited_adapter_ok = False
+                if isinstance(src_state, dict):
+                    raw_ad = src_state.get("promoted_adapter_path")
+                    if raw_ad and Path(str(raw_ad)).is_file():
+                        dst_ad = self.ckpt_dir / "inherited_adapter.json"
+                        _atomic_copy_file(Path(str(raw_ad)), dst_ad)
+                        state["promoted_adapter_path"] = str(dst_ad)
+                        inherited_adapter_ok = True
+
+                (
+                    seed_elites,
+                    seed_best_deck,
+                    seed_best_wr,
+                    seed_best_score,
+                    seed_history,
+                    seed_best_pm,
+                ) = _load_seed_from_run(src_ckpt)
+
+                state["seeded_from"] = str(self.cfg.resume_from)
+                atomic_write_json(state_path, state)
+
+                copied_screen = False
+                src_screen = src_ckpt / "stage1_screening.json"
+                if not self.cfg.rerun_screening_on_deepen and src_screen.is_file():
+                    _atomic_copy_file(src_screen, self.ckpt_dir / "stage1_screening.json")
+                    copied_screen = True
+
+                if seed_elites:
+                    if not self.cfg.rerun_screening_on_deepen and (self.ckpt_dir / "stage1_screening.json").is_file():
+                        seeded_s1: dict[str, Any] = {
+                            "stage": "stage1_ga",
+                            "completed_generations": preset.generations_stage1,
+                            "population": seed_elites,
+                            "elites": seed_elites,
+                            "best_deck": seed_best_deck or seed_elites[0],
+                            "best_wr": seed_best_wr,
+                            "best_score": seed_best_score,
+                            "best_per_matchup": seed_best_pm,
+                            "objective": self.cfg.objective,
+                            "search_mode": self.cfg.search_mode,
+                            "history": seed_history,
+                            "seeded_from": str(self.cfg.resume_from),
+                        }
+                        atomic_write_json(self.ckpt_dir / "stage1_ga.json", seeded_s1)
+                    else:
+                        inherited_initial_decks = [
+                            Deck(leader=d["leader"], cards=d["cards"]) for d in seed_elites
+                        ]
+
+                print(
+                    f"[deepen] Seeded from {self.cfg.resume_from} "
+                    f"(elites={len(seed_elites)}, copied_screening={copied_screen}, "
+                    f"inherited_adapter={inherited_adapter_ok}, "
+                    f"rerun_screening={self.cfg.rerun_screening_on_deepen})",
+                    flush=True,
+                )
 
         with NativeRustEnv(
             lib_path=self.artifacts_dir / "libopen_optcg_native.so",
@@ -257,6 +415,7 @@ class CoEvolutionOrchestrator:
                 self.effective_meta,
                 device=self.device,
                 batch_size=self.cfg.batch_size,
+                use_compile=self.cfg.use_compile,
             )
             tracker = LiveProgressTracker(
                 self.ckpt_dir,
@@ -464,6 +623,7 @@ class CoEvolutionOrchestrator:
                         halving_seeds=preset.halving_seeds,
                         seed_prefix=f"s1-ga-{self.cfg.seed}",
                         rng_seed=self.cfg.seed + 101,
+                        initial_decks=inherited_initial_decks,
                         candidate_model=pilot_model,
                         candidate_meta=pilot_meta,
                         resume_state=s1_ga_state,
@@ -471,6 +631,8 @@ class CoEvolutionOrchestrator:
                         search_mode=self.cfg.search_mode,
                         objective=self.cfg.objective,
                         minimax_alpha=self.cfg.minimax_alpha,
+                        cvar_k=self.cfg.cvar_k,
+                        consistency_penalty=self.cfg.consistency_penalty,
                         on_halving_round=_on_s1_halving,
                         on_gen_complete=_on_s1_gen,
                     )
@@ -667,6 +829,8 @@ class CoEvolutionOrchestrator:
                             search_mode=self.cfg.search_mode,
                             objective=self.cfg.objective,
                             minimax_alpha=self.cfg.minimax_alpha,
+                            cvar_k=self.cfg.cvar_k,
+                            consistency_penalty=self.cfg.consistency_penalty,
                             on_halving_round=_on_s3_halving,
                             on_gen_complete=_on_s3_gen,
                         )
@@ -736,6 +900,8 @@ class CoEvolutionOrchestrator:
                         search_mode=self.cfg.search_mode,
                         objective=self.cfg.objective,
                         minimax_alpha=self.cfg.minimax_alpha,
+                        cvar_k=self.cfg.cvar_k,
+                        consistency_penalty=self.cfg.consistency_penalty,
                         on_step_complete=_on_polish_step,
                     )
                     if preset.polish_max_steps > 0:
@@ -774,7 +940,7 @@ class CoEvolutionOrchestrator:
                         detail=f"以 {preset.heldout_seeds} 組未見種子評估最終冠軍牌表",
                     )
                     print(
-                        f"[heldout] Validating champion on {preset.heldout_seeds} unseen paired seeds...",
+                        f"[heldout] Validating champion on {preset.heldout_seeds} unseen paired seeds (blind variants)...",
                         flush=True,
                     )
                     champ_res = evaluator.evaluate(
@@ -785,6 +951,7 @@ class CoEvolutionOrchestrator:
                         candidate_meta=pilot_meta,
                         record_traces_count=preset.trace_count,
                         track_cards=True,
+                        variant_split="blind",
                     )
                     tracker.update_leading_deck(
                         champion,
@@ -819,6 +986,7 @@ class CoEvolutionOrchestrator:
                             candidate_model=pilot_model,
                             candidate_meta=pilot_meta,
                             track_cards=False,
+                            variant_split="blind",
                         )
                         human_summary = _eval_summary_dict(human_res)
                         pd = paired_difference(champ_res.per_game_outcomes, human_res.per_game_outcomes)
@@ -833,8 +1001,67 @@ class CoEvolutionOrchestrator:
                             "wins_human_only": pd.wins_b_only,
                         }
 
+                    has_distinct_blind = any(
+                        (not opp.is_mirror)
+                        and opp.blind_variant_decks
+                        and opp.variant_decks
+                        and opp.blind_variant_decks != opp.variant_decks
+                        for opp in self.effective_meta
+                    )
+                    train_vs_blind: dict[str, Any] | None = None
+                    if has_distinct_blind:
+                        tvb_seeds = min(64, max(1, preset.heldout_seeds))
+                        print(
+                            f"[heldout] Checking train-vs-blind generalization gap ({tvb_seeds} paired seeds)...",
+                            flush=True,
+                        )
+                        tr_res = evaluator.evaluate(
+                            champion,
+                            tvb_seeds,
+                            f"heldout-final-{self.cfg.seed}",
+                            candidate_model=pilot_model,
+                            candidate_meta=pilot_meta,
+                            track_cards=False,
+                            variant_split="train",
+                        )
+                        train_vs_blind = {
+                            "train_wr": float(tr_res.weighted_wr),
+                            "blind_wr": float(champ_res.weighted_wr),
+                            "gap": float(tr_res.weighted_wr - champ_res.weighted_wr),
+                            "train_games": int(tr_res.total_games),
+                            "blind_games": int(champ_res.total_games),
+                        }
+
+                    champ_summary = _eval_summary_dict(champ_res)
+                    opponent_audit = build_opponent_strength_audit(
+                        champ_summary["per_matchup"],
+                        (human_summary or {}).get("per_matchup"),
+                        self.effective_meta,
+                        self.adapters_dir,
+                    )
+
+                    counter_adaptation: dict[str, Any] | None = None
+                    if self.cfg.counter_adapt_top_k > 0:
+                        print(
+                            f"[counter-adapt] Stress-testing top {self.cfg.counter_adapt_top_k} meta opponents...",
+                            flush=True,
+                        )
+                        counter_adaptation = run_counter_adaptation_stress_test(
+                            env=env,
+                            evaluator=evaluator,
+                            champion=champion,
+                            champion_model=pilot_model,
+                            champion_meta=pilot_meta,
+                            top_k=self.cfg.counter_adapt_top_k,
+                            adapt_iters=min(4, max(1, preset.ppo.iterations)),
+                            decisions_per_iter=min(4096, max(16, preset.ppo.decisions_per_iter)),
+                            eval_seeds=min(32, max(1, preset.heldout_seeds)),
+                            seed_prefix=f"counter-{self.cfg.seed}",
+                            rng_seed=self.cfg.seed + 77,
+                        )
+
                     val_data = {
-                        "champion": _eval_summary_dict(champ_res),
+                        "champion": champ_summary,
                         "card_stats": {k: v.to_dict() for k, v in champ_res.card_stats.items()},
                         "card_stats_raw": {
                             k: {
@@ -850,6 +1077,9 @@ class CoEvolutionOrchestrator:
                         },
                         "human_baseline": human_summary,
                         "vs_human_paired": vs_human_diff,
+                        "train_vs_blind": train_vs_blind,
+                        "opponent_audit": opponent_audit,
+                        "counter_adaptation": counter_adaptation,
                         "replays": replay_files,
                     }
                     atomic_write_json(val_ckpt, val_data)
@@ -886,7 +1116,11 @@ class CoEvolutionOrchestrator:
                         cid: CardGameStats(**raw) for cid, raw in val_data["card_stats_raw"].items()
                     }
                     attribution_rows = merge_card_attribution(
-                        champion, self.catalog, cs_objs, ab_entries
+                        champion,
+                        self.catalog,
+                        cs_objs,
+                        ab_entries,
+                        opponent_names={o.id: o.name for o in self.effective_meta},
                     )
                     h_diff = human_vs_champion_diff(champion, self.human_deck, self.catalog)
                     attr_data = {
@@ -900,6 +1134,7 @@ class CoEvolutionOrchestrator:
 
         # --- Reporting (all deliverables including interactive dashboard.html) ---
         constraints_dict = asdict(self.cfg.constraints.normalized())
+        resumed_from_str = str(self.cfg.resume_from) if self.cfg.resume_from is not None else None
         report_paths = generate_all_reports(
             reports_dir=self.reports_dir,
             leader_id=self.cfg.leader,
@@ -918,14 +1153,22 @@ class CoEvolutionOrchestrator:
             minimax_alpha=self.cfg.minimax_alpha,
             search_mode=self.cfg.search_mode,
             constraints=constraints_dict,
+            cvar_k=self.cfg.cvar_k,
+            consistency_penalty=self.cfg.consistency_penalty,
+            multi_variant_opponents=self.cfg.multi_variant_opponents,
+            use_compile=self.cfg.use_compile,
+            resumed_from=resumed_from_str,
         )
         summary = {
             "leader": self.cfg.leader,
             "format_name": self.cfg.format_name,
             "objective": self.cfg.objective,
             "minimax_alpha": self.cfg.minimax_alpha,
+            "cvar_k": self.cfg.cvar_k,
+            "consistency_penalty": self.cfg.consistency_penalty,
             "search_mode": self.cfg.search_mode,
             "constraints": constraints_dict,
+            "resumed_from": resumed_from_str,
             "champion_id": champion.short_id(),
             "champion_cards": dict(champion.cards),
             "heldout_wr": val_data["champion"]["weighted_wr"],
@@ -933,6 +1176,9 @@ class CoEvolutionOrchestrator:
             "ci95_low": val_data["champion"]["ci95_low"],
             "ci95_high": val_data["champion"]["ci95_high"],
             "vs_human_paired": val_data.get("vs_human_paired"),
+            "train_vs_blind": val_data.get("train_vs_blind"),
+            "opponent_audit": val_data.get("opponent_audit"),
+            "counter_adaptation": val_data.get("counter_adaptation"),
             "promoted_adapter_path": state.get("promoted_adapter_path"),
             "report_paths": report_paths,
         }

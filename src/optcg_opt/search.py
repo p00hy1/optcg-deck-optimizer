@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import random
 from collections.abc import Callable
@@ -22,6 +23,8 @@ from .live_progress import serialize_matchups
 from .model import CompactScorerPyTorch, LoadedPackMeta
 
 _VALID_SEARCH_MODES = ("hybrid_bandit", "classic")
+_VALID_OBJECTIVES = ("weighted", "minimax_blend", "robust_core")
+_GENERIC_TRAITS = frozenset({"", "?", "-", "n/a", "none", "unknown"})
 _SYNERGY_MUTATION_PROB = 0.35
 
 
@@ -417,11 +420,17 @@ def _tournament_select(
     *,
     objective: str = "weighted",
     minimax_alpha: float = 0.25,
+    cvar_k: int = 3,
+    consistency_penalty: float = 0.015,
 ) -> Deck:
     sample = rng.sample(ranked, k=min(k, len(ranked)))
     sample.sort(
         key=lambda item: compute_objective_score(
-            item[1], objective=objective, minimax_alpha=minimax_alpha
+            item[1],
+            objective=objective,
+            minimax_alpha=minimax_alpha,
+            cvar_k=cvar_k,
+            consistency_penalty=consistency_penalty,
         ),
         reverse=True,
     )
@@ -449,15 +458,17 @@ def run_ga_search(
     search_mode: str = "hybrid_bandit",
     objective: str = "weighted",
     minimax_alpha: float = 0.25,
+    cvar_k: int = 3,
+    consistency_penalty: float = 0.015,
     on_halving_round: Callable[[int, int, int, int, int], None] | None = None,
     on_gen_complete: Callable[[int, Deck, EvalResult, float, Deck, EvalResult | None], None] | None = None,
 ) -> dict[str, Any]:
     """Run paired-seed evolutionary search with Successive Halving and generation checkpoints."""
     mode = _normalize_search_mode(search_mode)
     obj = objective.strip().lower()
-    if obj not in ("weighted", "minimax_blend"):
+    if obj not in _VALID_OBJECTIVES:
         raise ValueError(
-            f"Unknown objective {objective!r}; expected 'weighted' or 'minimax_blend'."
+            f"Unknown objective {objective!r}; expected 'weighted', 'minimax_blend', or 'robust_core'."
         )
 
     pool = validator.legal_pool(leader_id)
@@ -515,7 +526,11 @@ def run_ga_search(
                 zip(survivors, res_list),
                 key=lambda item: (
                     compute_objective_score(
-                        item[1], objective=obj, minimax_alpha=minimax_alpha
+                        item[1],
+                        objective=obj,
+                        minimax_alpha=minimax_alpha,
+                        cvar_k=cvar_k,
+                        consistency_penalty=consistency_penalty,
                     ),
                     -item[1].weighted_se,
                 ),
@@ -523,12 +538,40 @@ def run_ga_search(
             )
             last_results = ranked
             if s_idx < len(stages) - 1:
-                keep = max(elites, (len(ranked) + 1) // 2)
-                survivors = [d for d, _ in ranked[:keep]]
+                keep_cap = max(elites, (len(ranked) + 1) // 2)
+                top_score = compute_objective_score(
+                    ranked[0][1],
+                    objective=obj,
+                    minimax_alpha=minimax_alpha,
+                    cvar_k=cvar_k,
+                    consistency_penalty=consistency_penalty,
+                )
+                top_se = ranked[0][1].weighted_se
+                kept_decks = [d for d, _ in ranked[:elites]]
+                for d, res in ranked[elites:keep_cap]:
+                    cand_score = compute_objective_score(
+                        res,
+                        objective=obj,
+                        minimax_alpha=minimax_alpha,
+                        cvar_k=cvar_k,
+                        consistency_penalty=consistency_penalty,
+                    )
+                    if (
+                        top_se > 0
+                        and res.weighted_se > 0
+                        and (top_score - cand_score) > 2.5 * math.hypot(top_se, res.weighted_se)
+                    ):
+                        continue
+                    kept_decks.append(d)
+                survivors = kept_decks
 
         gen_best_deck, gen_best_res = last_results[0]
         gen_best_score = compute_objective_score(
-            gen_best_res, objective=obj, minimax_alpha=minimax_alpha
+            gen_best_res,
+            objective=obj,
+            minimax_alpha=minimax_alpha,
+            cvar_k=cvar_k,
+            consistency_penalty=consistency_penalty,
         )
         gen_min_wr, _ = _min_matchup_wr(gen_best_res)
         mean_wr = sum(r.weighted_wr for _, r in last_results) / max(1, len(last_results))
@@ -556,6 +599,8 @@ def run_ga_search(
                     elites,
                     objective=obj,
                     minimax_alpha=minimax_alpha,
+                    cvar_k=cvar_k,
+                    consistency_penalty=consistency_penalty,
                 )
             ]
         else:
@@ -594,10 +639,20 @@ def run_ga_search(
             attempts += 1
             if len(last_results) >= 2 and rng.random() < 0.55:
                 p1 = _tournament_select(
-                    last_results, rng, objective=obj, minimax_alpha=minimax_alpha
+                    last_results,
+                    rng,
+                    objective=obj,
+                    minimax_alpha=minimax_alpha,
+                    cvar_k=cvar_k,
+                    consistency_penalty=consistency_penalty,
                 )
                 p2 = _tournament_select(
-                    last_results, rng, objective=obj, minimax_alpha=minimax_alpha
+                    last_results,
+                    rng,
+                    objective=obj,
+                    minimax_alpha=minimax_alpha,
+                    cvar_k=cvar_k,
+                    consistency_penalty=consistency_penalty,
                 )
                 child = crossover_decks(p1, p2, validator, rng, pool, weights)
                 if rng.random() < 0.65:
@@ -607,7 +662,12 @@ def run_ga_search(
                 child = validator.sample_random_deck(leader_id, rng, pool=pool, card_weights=None)
             else:
                 parent = _tournament_select(
-                    last_results, rng, objective=obj, minimax_alpha=minimax_alpha
+                    last_results,
+                    rng,
+                    objective=obj,
+                    minimax_alpha=minimax_alpha,
+                    cvar_k=cvar_k,
+                    consistency_penalty=consistency_penalty,
                 )
                 child = _mutate_for_mode(parent, validator, rng, pool, weights, mode)
             fp = child.fingerprint()
@@ -653,6 +713,55 @@ def run_ga_search(
     return final_state
 
 
+def _build_polish_bench(
+    deck: Deck,
+    ranked_pool: list[str],
+    validator: DeckValidator,
+    legal_pool: list[CardInfo],
+) -> list[str]:
+    """Select up to 32 polish candidates: top 24 ranked + up to 8 trait-matched legal cards."""
+    bench: list[str] = []
+    bench_set: set[str] = set()
+    for cid in ranked_pool:
+        if cid in deck.cards or cid in bench_set:
+            continue
+        bench.append(cid)
+        bench_set.add(cid)
+        if len(bench) >= 24:
+            break
+
+    active_traits: set[str] = set()
+    leader_info = validator.catalog.get_card(deck.leader)
+    if leader_info is not None:
+        for t in leader_info.types:
+            t_clean = t.strip()
+            if len(t_clean) > 1 and t_clean.lower() not in _GENERIC_TRAITS:
+                active_traits.add(t_clean)
+    for cid in deck.cards:
+        info = validator.catalog.get_card(cid)
+        if info is None:
+            continue
+        for t in info.types:
+            t_clean = t.strip()
+            if len(t_clean) > 1 and t_clean.lower() not in _GENERIC_TRAITS:
+                active_traits.add(t_clean)
+
+    if active_traits:
+        rank_pos = {cid: idx for idx, cid in enumerate(ranked_pool)}
+        trait_cands = [
+            c.card_number
+            for c in legal_pool
+            if c.card_number not in deck.cards
+            and c.card_number not in bench_set
+            and any(t.strip() in active_traits for t in c.types)
+        ]
+        trait_cands.sort(key=lambda cid: (rank_pos.get(cid, len(rank_pos)), cid))
+        for cid in trait_cands[:8]:
+            bench.append(cid)
+            bench_set.add(cid)
+    return bench
+
+
 def run_coordinate_polish(
     *,
     start_deck: Deck,
@@ -665,26 +774,29 @@ def run_coordinate_polish(
     candidate_model: CompactScorerPyTorch | None = None,
     candidate_meta: LoadedPackMeta | None = None,
     z_threshold: float = 2.0,
-    max_neighbors_per_step: int = 24,
+    max_neighbors_per_step: int = 36,
     rng_seed: int = 99,
     search_mode: str = "hybrid_bandit",
     objective: str = "weighted",
     minimax_alpha: float = 0.25,
+    cvar_k: int = 3,
+    consistency_penalty: float = 0.015,
     on_step_complete: Callable[[int, Deck, EvalResult, dict[str, Any]], None] | None = None,
 ) -> tuple[Deck, list[dict[str, Any]]]:
     """Phase 3: greedy +1/-1 copy polish adopting changes under paired statistical gates."""
     _normalize_search_mode(search_mode)
     obj = objective.strip().lower()
-    if obj not in ("weighted", "minimax_blend"):
+    if obj not in _VALID_OBJECTIVES:
         raise ValueError(
-            f"Unknown objective {objective!r}; expected 'weighted' or 'minimax_blend'."
+            f"Unknown objective {objective!r}; expected 'weighted', 'minimax_blend', or 'robust_core'."
         )
 
     rng = random.Random(rng_seed)
     current = start_deck.copy()
     locked = validator.constraints.locked_cards
     partners = validator.banned_partner_map()
-    bench = [cid for cid in ranked_pool if cid not in current.cards][:12]
+    legal_pool = validator.legal_pool(start_deck.leader)
+    bench = _build_polish_bench(current, ranked_pool, validator, legal_pool)
     log: list[dict[str, Any]] = []
 
     for step in range(max_steps):
@@ -731,7 +843,11 @@ def run_coordinate_polish(
         )
         base_res = results[0]
         base_obj = compute_objective_score(
-            base_res, objective=obj, minimax_alpha=minimax_alpha
+            base_res,
+            objective=obj,
+            minimax_alpha=minimax_alpha,
+            cvar_k=cvar_k,
+            consistency_penalty=consistency_penalty,
         )
         base_min_wr, base_worst_opp = _min_matchup_wr(base_res)
 
@@ -741,7 +857,11 @@ def run_coordinate_polish(
         for (drop_id, add_id, cand), res in zip(neighbors, results[1:]):
             diff = paired_difference(res.per_game_outcomes, base_res.per_game_outcomes)
             cand_obj = compute_objective_score(
-                res, objective=obj, minimax_alpha=minimax_alpha
+                res,
+                objective=obj,
+                minimax_alpha=minimax_alpha,
+                cvar_k=cvar_k,
+                consistency_penalty=consistency_penalty,
             )
             cand_min_wr, _ = _min_matchup_wr(res)
             if base_worst_opp is not None:
@@ -853,6 +973,6 @@ def run_coordinate_polish(
             break
         current = cand
         # Refresh bench pool relative to updated deck
-        bench = [cid for cid in ranked_pool if cid not in current.cards][:12]
+        bench = _build_polish_bench(current, ranked_pool, validator, legal_pool)
 
     return current, log
