@@ -1,0 +1,59 @@
+# optcg-deck-optimizer
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/p00hy1/optcg-deck-optimizer/blob/main/notebooks/OPTCG_Deck_Optimizer_Colab.ipynb)
+
+A general-purpose, Google Colab Pro/Pro+ (L4 / A100) AI optimizer that discovers the highest-win-rate **50-card One Piece Card Game (OPCG) decklist** for any Standard-legal Leader using:
+
+- **MIT-licensed [`daavoo/open-optcg`](https://github.com/daavoo/open-optcg)** (pinned at commit `597680d663c42df35d95c61cc68e5aa30b0cf77c`) with a patched multi-threaded **Rust rules engine** (`libopen_optcg_native.so`) supporting dynamic inline `p1Deck` / `p2Deck` payloads.
+- **Exact PyTorch CUDA port** of `model-v74-ppo` (`COMPACT_VERSION = 10`, 6-layer Matchup AdaLN-Zero Transformer + 19 specialist LoRA adapters), verified **100% greedy action-by-action parity** against Rust (including card-row remapping across newly added cards).
+- **2-Stage Alternating Co-evolution**:
+  1. **Stage 1**: Full-pool single-card marginal screening + paired-seed Genetic Algorithm with Successive Halving.
+  2. **Stage 2**: On-policy PyTorch CUDA **PPO + LoRA** pilot fine-tuning over top discovered builds (with league opponents & regression guard, exportable back to `open-optcg` `compact-adapter` JSON).
+  3. **Stage 3**: Refined GA search with the upgraded LoRA pilot (`deep` preset runs 2 co-evolution cycles), followed by **> 2 SE** greedy coordinate copy polish and **held-out unseen-seed validation**.
+- **Strict Official Legality**: Enforces 50 cards, Standard rotation, official banlist, `BANNED_PAIRS`, Leader restrictions, and per-card `copyLimit` (e.g., `OP18-093` Sleeptids allows up to 50 copies in `OP18-060` Saint Gunko). Optional user guardrails (`locked_cards`, `banned_cards`, `min_2k_counters`, `max_non_counters`).
+- **Crash-Resilient Google Drive Workflow**: Atomic `.tmp` + `os.replace` checkpoints and Drive-cached compiled Rust artifacts so subsequent Colab sessions boot quickly and auto-resume.
+
+> **Disclaimer**: Unofficial fan tooling. Does not scrape, automate, or connect to OPlayTCG or any third-party online PvP ladder. Contains zero copyrighted card artwork or printed card text.
+
+## Quick Start (Google Colab Pro / Pro+)
+
+1. Click **Open In Colab** above.
+2. Select **L4** or **A100** GPU (`Runtime → Change runtime type`).
+3. Run cells 1–6. Defaults target **Saint Gunko (`OP18-060`)** with preset `standard` and **Mirror Match enabled (12%)**.
+
+## Output Deliverables (`<work_dir>/reports/`)
+
+1. **`champion_deck.txt`**, **`summary.md`**, **`summary.json`** — Simulator-ready 50-card import decklist, held-out weighted Meta WR & 95% CI, and paired delta vs human tournament baseline.
+2. **`matchup_matrix.csv`** — Per-opponent win rate split by Going 1st (P1) vs Going 2nd (P2).
+3. **`card_attribution.csv`** — Paired ablation ΔWR ± SE (cutting 1 copy) plus Opening Hand WR, Drawn WR, Played WR, and Play Rate.
+4. **Visual Charts** — `evolution_curve.png`, `card_slot_heatmap.png`, `human_vs_ai_diff.png`.
+5. **`replays/*.jsonl`** — Representative win/loss traces formatted in Open OPTCG v2 JSONL (with `p1CustomDeck` / `p2CustomDeck`) ready to load in https://daavoo.github.io/open-optcg/#replay.
+
+## Presets (`configs/presets.yaml`)
+
+| Preset | Typical Time (Colab L4/A100) | Description |
+| --- | --- | --- |
+| `quick` | ~15–30 min | Fast validation & prototyping (1 co-evolution cycle) |
+| `standard` | ~2–4 hours | Full search + 1 PPO/LoRA co-evolution cycle |
+| `deep` | ~6–12 hours | Wide population + 2 PPO/LoRA co-evolution cycles + 400 held-out seeds |
+
+## Local CLI Usage
+
+```bash
+# 1. Build/cache patched Rust engine + model-v74-ppo
+python scripts/setup_engine.py --cache-dir .cache/artifacts
+
+# 2. Verify PyTorch <-> Rust parity
+optcg-opt parity-check --artifacts-dir .cache/artifacts --leader OP18-060
+
+# 3. Validate a decklist
+optcg-opt validate-deck --artifacts-dir .cache/artifacts --deck-file my_deck.txt
+
+# 4. Run full optimization (auto-resumes from --work-dir)
+optcg-opt run --leader OP18-060 --preset standard \
+  --artifacts-dir .cache/artifacts --work-dir runs/op18_060
+```
+
+## License
+
+Code in this repository is licensed under the MIT License. One Piece Card Game trademarks, card names, and game mechanics belong to their respective owners.
