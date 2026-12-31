@@ -22,6 +22,48 @@ PATCH_PATH = REPO_ROOT / "patches" / "open_optcg_dynamic_decks.patch"
 UPSTREAM_REPO = "daavoo/open-optcg"
 GITHUB_API_BASE = f"https://api.github.com/repos/{UPSTREAM_REPO}"
 _MODEL_RELEASE_RE = re.compile(r"^model-v(\d+)-ppo$")
+_SAFE_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+class _InstallRollbackError(OSError):
+    """Raised when staged artifact installation fails, carrying rollback status."""
+
+    def __init__(self, cause: OSError, *, rollback_ok: bool, backup_dir: Path) -> None:
+        super().__init__(cause.errno, str(cause))
+        self.__cause__ = cause
+        self.rollback_ok = rollback_ok
+        self.backup_dir = backup_dir
+
+
+def validate_sync_targets(
+    target_sha: str | None,
+    target_model_release: str | None,
+) -> tuple[str | None, str | None]:
+    """Validate optional commit SHA and model release tag against CLI/path/URL injection."""
+    clean_sha: str | None = None
+    if target_sha is not None:
+        if not isinstance(target_sha, str):
+            raise ValueError(f"Invalid target_sha type: {type(target_sha).__name__}")
+        candidate = target_sha.strip()
+        if not candidate or not _SAFE_SHA_RE.fullmatch(candidate):
+            raise ValueError(f"Invalid target_sha {target_sha!r}; expected 7-40 hex chars.")
+        clean_sha = candidate
+
+    clean_rel: str | None = None
+    if target_model_release is not None:
+        if not isinstance(target_model_release, str):
+            raise ValueError(
+                f"Invalid target_model_release type: {type(target_model_release).__name__}"
+            )
+        candidate = target_model_release.strip()
+        if not candidate or not _MODEL_RELEASE_RE.fullmatch(candidate):
+            raise ValueError(
+                f"Invalid target_model_release {target_model_release!r}; "
+                "expected 'model-v<N>-ppo'."
+            )
+        clean_rel = candidate
+
+    return clean_sha, clean_rel
 
 
 def _github_headers() -> dict[str, str]:
@@ -166,6 +208,8 @@ def check_upstream_status(artifacts_dir: Path, *, timeout_s: float = 15.0) -> di
 
 def _copy_staging_to_sibling(staging_cache: Path, stage_sibling: Path) -> None:
     for item in staging_cache.iterdir():
+        if item.name.startswith(".optcg_sync_"):
+            continue
         dest = stage_sibling / item.name
         if item.is_dir():
             shutil.copytree(item, dest)
@@ -180,53 +224,72 @@ def _install_staged_artifacts(
     target_model_release: str,
 ) -> None:
     artifacts_dir.mkdir(parents=True, exist_ok=True)
+    models_root = artifacts_dir / "models"
+    dst_model_dir = models_root / target_model_release
+    if (
+        not dst_model_dir.resolve().is_relative_to(models_root.resolve())
+        or dst_model_dir.resolve() == models_root.resolve()
+    ):
+        raise ValueError(f"Refusing unsafe model release path: {target_model_release!r}")
+    staged_models_root = stage_sibling / "models"
+    staged_model_dir = staged_models_root / target_model_release
+    if staged_models_root.exists() and (
+        not staged_model_dir.resolve().is_relative_to(staged_models_root.resolve())
+        or staged_model_dir.resolve() == staged_models_root.resolve()
+    ):
+        raise ValueError(f"Refusing unsafe staged model release path: {target_model_release!r}")
+
     replaced: list[tuple[Path, Path | None]] = []
     try:
         # Install non-manifest top-level files first.
         for item in sorted(stage_sibling.iterdir(), key=lambda p: p.name):
-            if item.name in ("manifest.json", "models"):
+            if item.name in ("manifest.json", "models") or item.name.startswith(".optcg_sync_"):
                 continue
             dst = artifacts_dir / item.name
-            bak: Path | None = None
             if dst.exists() or dst.is_symlink():
-                bak = backup_dir / item.name
+                bak: Path | None = backup_dir / item.name
                 os.replace(dst, bak)
+                replaced.append((dst, bak))
+            else:
+                replaced.append((dst, None))
             os.replace(item, dst)
-            replaced.append((dst, bak))
 
         # Install the target model release directory atomically.
-        staged_model_dir = stage_sibling / "models" / target_model_release
         if staged_model_dir.is_dir():
-            models_root = artifacts_dir / "models"
             models_root.mkdir(parents=True, exist_ok=True)
-            dst_model_dir = models_root / target_model_release
-            bak_model_dir: Path | None = None
             if dst_model_dir.exists() or dst_model_dir.is_symlink():
                 bak_root = backup_dir / "models"
                 bak_root.mkdir(parents=True, exist_ok=True)
-                bak_model_dir = bak_root / target_model_release
+                bak_model_dir: Path | None = bak_root / target_model_release
                 os.replace(dst_model_dir, bak_model_dir)
+                replaced.append((dst_model_dir, bak_model_dir))
+            else:
+                replaced.append((dst_model_dir, None))
             os.replace(staged_model_dir, dst_model_dir)
-            replaced.append((dst_model_dir, bak_model_dir))
 
         # Replace manifest.json last so readers only see the new manifest once assets are in place.
         staged_manifest = stage_sibling / "manifest.json"
         dst_manifest = artifacts_dir / "manifest.json"
-        bak_manifest: Path | None = None
         if dst_manifest.exists() or dst_manifest.is_symlink():
-            bak_manifest = backup_dir / "manifest.json"
+            bak_manifest: Path | None = backup_dir / "manifest.json"
             os.replace(dst_manifest, bak_manifest)
+            replaced.append((dst_manifest, bak_manifest))
+        else:
+            replaced.append((dst_manifest, None))
         os.replace(staged_manifest, dst_manifest)
-        replaced.append((dst_manifest, bak_manifest))
-    except OSError:
+    except OSError as exc:
+        rollback_ok = True
         for dst, bak in reversed(replaced):
-            if dst.is_dir() and not dst.is_symlink():
-                shutil.rmtree(dst, ignore_errors=True)
-            elif dst.exists() or dst.is_symlink():
-                dst.unlink(missing_ok=True)
-            if bak is not None and (bak.exists() or bak.is_symlink()):
-                os.replace(bak, dst)
-        raise
+            try:
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst)
+                elif dst.exists() or dst.is_symlink():
+                    dst.unlink(missing_ok=True)
+                if bak is not None and (bak.exists() or bak.is_symlink()):
+                    os.replace(bak, dst)
+            except OSError:
+                rollback_ok = False
+        raise _InstallRollbackError(exc, rollback_ok=rollback_ok, backup_dir=backup_dir) from exc
 
 
 def safe_sync_upstream(
@@ -241,6 +304,16 @@ def safe_sync_upstream(
     open_optcg_dir = Path(open_optcg_dir).resolve()
     se = _load_setup_engine()
     patch_path = Path(getattr(se, "PATCH_PATH", PATCH_PATH))
+
+    try:
+        target_sha, target_model_release = validate_sync_targets(target_sha, target_model_release)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "stage": "validate_target",
+            "rolled_back": True,
+            "error": str(exc),
+        }
 
     if target_sha is None or target_model_release is None:
         status = check_upstream_status(artifacts_dir)
@@ -267,8 +340,26 @@ def safe_sync_upstream(
         _, current_rel = _read_manifest(artifacts_dir)
         target_model_release = current_rel or str(se.MODEL_RELEASE_TAG)
 
-    target_sha = target_sha.strip()
-    target_model_release = target_model_release.strip()
+    try:
+        validated_sha, validated_rel = validate_sync_targets(target_sha, target_model_release)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "stage": "validate_target",
+            "rolled_back": True,
+            "error": str(exc),
+        }
+    assert validated_sha is not None and validated_rel is not None
+    target_sha = validated_sha
+    target_model_release = validated_rel
+
+    cargo_bin = Path.home() / ".cargo" / "bin"
+    if cargo_bin.is_dir():
+        cargo_bin_str = str(cargo_bin)
+        path_val = os.environ.get("PATH", "")
+        path_parts = path_val.split(os.pathsep) if path_val else []
+        if cargo_bin_str not in path_parts:
+            os.environ["PATH"] = os.pathsep.join([cargo_bin_str, *path_parts])
 
     try:
         with tempfile.TemporaryDirectory(prefix="optcg_upstream_sync_") as tmpdir:
@@ -307,8 +398,19 @@ def safe_sync_upstream(
                     check=True,
                 )
 
+            resolved = subprocess.run(
+                ["git", "rev-parse", "--verify", f"{target_sha}^{{commit}}"],
+                cwd=isolated_src,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            full_sha, _ = validate_sync_targets(resolved.stdout.strip(), None)
+            assert full_sha is not None
+            target_sha = full_sha
+
             subprocess.run(
-                ["git", "checkout", "--detach", "--force", target_sha],
+                ["git", "checkout", "--detach", "--force", full_sha, "--"],
                 cwd=isolated_src,
                 capture_output=True,
                 text=True,
@@ -333,15 +435,15 @@ def safe_sync_upstream(
                         "existing cache preserved untouched."
                     ),
                     "detail": detail,
-                    "target_sha": target_sha,
+                    "target_sha": full_sha,
                     "target_model_release": target_model_release,
                 }
 
-            manifest = se.build_and_cache(
+            se.build_and_cache(
                 staging_cache,
                 isolated_src,
                 skip_build_if_cached=False,
-                target_sha=target_sha,
+                target_sha=full_sha,
                 target_model_release=target_model_release,
             )
 
@@ -360,17 +462,27 @@ def safe_sync_upstream(
                     "stage": "verify_staging",
                     "rolled_back": True,
                     "error": f"Staging build incomplete; missing artifacts: {missing}",
-                    "target_sha": target_sha,
+                    "target_sha": full_sha,
                     "target_model_release": target_model_release,
                 }
 
-            artifacts_dir.parent.mkdir(parents=True, exist_ok=True)
+            manifest_data = json.loads(staged_manifest.read_text(encoding="utf-8"))
+            if not isinstance(manifest_data, dict):
+                raise TypeError("Staged manifest.json must be a JSON object.")
+            manifest_data["syncedFromUpstream"] = True
+            tmp_manifest = staging_cache / "manifest.json.tmp"
+            tmp_manifest.write_text(json.dumps(manifest_data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_manifest, staged_manifest)
+            manifest = manifest_data
+
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
             stage_sibling = Path(
-                tempfile.mkdtemp(prefix=f".{artifacts_dir.name}.stage_", dir=artifacts_dir.parent)
+                tempfile.mkdtemp(prefix=".optcg_sync_stage_", dir=artifacts_dir)
             )
             backup_dir = Path(
-                tempfile.mkdtemp(prefix=f".{artifacts_dir.name}.bak_", dir=artifacts_dir.parent)
+                tempfile.mkdtemp(prefix=".optcg_sync_bak_", dir=artifacts_dir)
             )
+            rollback_ok = True
             try:
                 _copy_staging_to_sibling(staging_cache, stage_sibling)
                 _install_staged_artifacts(
@@ -379,15 +491,32 @@ def safe_sync_upstream(
                     backup_dir,
                     target_model_release,
                 )
+            except _InstallRollbackError as exc:
+                rollback_ok = exc.rollback_ok
+                if not rollback_ok:
+                    return {
+                        "ok": False,
+                        "stage": "install",
+                        "rolled_back": False,
+                        "backup_dir": str(backup_dir),
+                        "error": (
+                            f"Artifact install and rollback failed ({exc}); "
+                            f"original backups preserved at {backup_dir}"
+                        ),
+                        "target_sha": full_sha,
+                        "target_model_release": target_model_release,
+                    }
+                raise
             finally:
                 shutil.rmtree(stage_sibling, ignore_errors=True)
-                shutil.rmtree(backup_dir, ignore_errors=True)
+                if rollback_ok:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
 
             return {
                 "ok": True,
                 "stage": "complete",
                 "rolled_back": False,
-                "target_sha": target_sha,
+                "target_sha": full_sha,
                 "target_model_release": target_model_release,
                 "manifest": manifest,
             }

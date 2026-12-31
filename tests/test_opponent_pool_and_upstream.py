@@ -546,7 +546,7 @@ def test_setup_engine_parameterized_target_kwargs(tmp_path: Path):
         patch.object(
             setup_engine,
             "download_file",
-            side_effect=lambda url, dest: dest.write_text("0123456789", encoding="utf-8"),
+            side_effect=lambda url, dest, **_kw: dest.write_text("0123456789", encoding="utf-8"),
         ),
     ):
         assets = setup_engine.download_model_release(models_out, model_release=rel)
@@ -562,3 +562,276 @@ def test_setup_engine_parameterized_target_kwargs(tmp_path: Path):
         ),
     ):
         setup_engine.download_model_release(tmp_path / "empty_dl", model_release=rel)
+
+
+# ---------------------------------------------------------------------------
+# Track 1 audit remediation regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_safe_sync_upstream_rejects_invalid_targets(tmp_path: Path):
+    artifacts_dir = tmp_path / "artifacts"
+    artifacts_dir.mkdir()
+    repo_dir = tmp_path / "open-optcg"
+
+    bad_sha = safe_sync_upstream(
+        artifacts_dir,
+        repo_dir,
+        target_sha="--upload-pack=evil",
+        target_model_release="model-v75-ppo",
+    )
+    assert bad_sha["ok"] is False
+    assert bad_sha["stage"] == "validate_target"
+    assert bad_sha["rolled_back"] is True
+
+    bad_rel = safe_sync_upstream(
+        artifacts_dir,
+        repo_dir,
+        target_sha="a" * 40,
+        target_model_release="../../etc",
+    )
+    assert bad_rel["ok"] is False
+    assert bad_rel["stage"] == "validate_target"
+    assert bad_rel["rolled_back"] is True
+
+
+def test_install_staged_artifacts_restores_backup_and_preserves_on_rollback_failure(tmp_path: Path):
+    import os as _os
+
+    from optcg_opt.upstream_sync import _install_staged_artifacts
+
+    artifacts_dir = tmp_path / "artifacts"
+    stage_dir = artifacts_dir / ".optcg_sync_stage_1"
+    backup_dir = artifacts_dir / ".optcg_sync_bak_1"
+    for d in (artifacts_dir, stage_dir, backup_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    (artifacts_dir / "mechanics-bundle.json").write_text('{"v": 1}', encoding="utf-8")
+    (artifacts_dir / "manifest.json").write_text('{"v": 1}', encoding="utf-8")
+    (stage_dir / "mechanics-bundle.json").write_text('{"v": 2}', encoding="utf-8")
+    (stage_dir / "manifest.json").write_text('{"v": 2}', encoding="utf-8")
+
+    real_replace = _os.replace
+
+    def fail_on_new_item(src: Any, dst: Any) -> None:
+        if Path(src) == stage_dir / "mechanics-bundle.json":
+            raise OSError("simulated replace failure")
+        real_replace(src, dst)
+
+    with (
+        patch("optcg_opt.upstream_sync.os.replace", side_effect=fail_on_new_item),
+        pytest.raises(OSError, match="simulated replace failure"),
+    ):
+        _install_staged_artifacts(stage_dir, artifacts_dir, backup_dir, "model-v75-ppo")
+
+    # Original file must be restored from backup even though os.replace(item, dst) failed
+    assert (artifacts_dir / "mechanics-bundle.json").read_text(encoding="utf-8") == '{"v": 1}'
+    assert (artifacts_dir / "manifest.json").read_text(encoding="utf-8") == '{"v": 1}'
+
+    # When rollback itself fails, backup_dir must be preserved and reported by safe_sync_upstream
+    repo_dir = tmp_path / "open-optcg"
+    base_sha = _init_git_repo(repo_dir, {"engine.txt": "line1\nline2\nline3\n"})
+    (repo_dir / "engine.txt").write_text("line1\nPATCHED\nline3\n", encoding="utf-8")
+    patch_text = subprocess.run(
+        ["git", "diff"], cwd=repo_dir, capture_output=True, text=True, check=True
+    ).stdout
+    _git(repo_dir, "checkout", "--", "engine.txt")
+    patch_path = tmp_path / "dynamic.patch"
+    patch_path.write_text(patch_text, encoding="utf-8")
+
+    def fake_build(
+        cache_dir: Path,
+        src_dir: Path,
+        skip_build_if_cached: bool,
+        *,
+        target_sha: str | None = None,
+        target_model_release: str | None = None,
+    ) -> dict[str, Any]:
+        for p in setup_engine.required_artifacts(cache_dir, model_release=target_model_release):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("new", encoding="utf-8")
+        m = {
+            "pinnedSha": target_sha,
+            "modelRelease": target_model_release,
+            "libFile": setup_engine.lib_filename(),
+            "modelAssets": ["scorer-model.json"],
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+        return m
+
+    def fail_stage_and_rollback(src: Any, dst: Any) -> None:
+        src_p = Path(src)
+        dst_p = Path(dst)
+        if ".optcg_sync_stage_" in str(src_p) and src_p.name == "mechanics-bundle.json":
+            raise OSError("install failed")
+        if ".optcg_sync_bak_" in str(src_p) and dst_p.name == "mechanics-bundle.json":
+            raise OSError("rollback failed")
+        real_replace(src, dst)
+
+    with (
+        patch.object(setup_engine, "PATCH_PATH", patch_path),
+        patch.object(setup_engine, "build_and_cache", side_effect=fake_build),
+        patch("optcg_opt.upstream_sync.os.replace", side_effect=fail_stage_and_rollback),
+    ):
+        res = safe_sync_upstream(
+            artifacts_dir,
+            repo_dir,
+            target_sha=base_sha,
+            target_model_release="model-v75-ppo",
+        )
+
+    assert res["ok"] is False
+    assert res["stage"] == "install"
+    assert res["rolled_back"] is False
+    preserved = Path(res["backup_dir"])
+    assert preserved.is_dir()
+    assert str(preserved) in res["error"]
+    assert (preserved / "mechanics-bundle.json").read_text(encoding="utf-8") == '{"v": 1}'
+
+
+def test_setup_engine_preserves_synced_from_upstream_cache(tmp_path: Path):
+    cache_dir = tmp_path / "cache"
+    rel = "model-v88-ppo"
+    sha = "b" * 40
+    for p in setup_engine.required_artifacts(cache_dir, model_release=rel):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("ok", encoding="utf-8")
+    manifest = {
+        "pinnedSha": sha,
+        "patchSha256": setup_engine.sha256_file(setup_engine.PATCH_PATH),
+        "compactAssetsScriptSha256": setup_engine.sha256_file(setup_engine.COMPACT_ASSETS_SCRIPT),
+        "catalogScriptSha256": setup_engine.sha256_file(setup_engine.CATALOG_SCRIPT),
+        "modelRelease": rel,
+        "syncedFromUpstream": True,
+    }
+    (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Strict exact cache check still rejects non-pinned SHA/release
+    expected_default = {
+        **manifest,
+        "pinnedSha": setup_engine.PINNED_SHA,
+        "modelRelease": setup_engine.MODEL_RELEASE_TAG,
+    }
+    assert setup_engine.is_cache_valid(cache_dir, expected_default) is False
+    assert setup_engine.is_synced_cache_valid(cache_dir, expected_default) is True
+
+    # Default build_and_cache call preserves the synced cache without downgrading
+    with patch.object(
+        setup_engine, "ensure_open_optcg_repo", side_effect=AssertionError("must not downgrade")
+    ):
+        got = setup_engine.build_and_cache(cache_dir, tmp_path / "src", skip_build_if_cached=True)
+    assert got == manifest
+
+    # Without syncedFromUpstream=True, cache is not treated as a synced cache hit
+    manifest_no_flag = {k: v for k, v in manifest.items() if k != "syncedFromUpstream"}
+    (cache_dir / "manifest.json").write_text(json.dumps(manifest_no_flag), encoding="utf-8")
+    assert setup_engine.is_synced_cache_valid(cache_dir, expected_default) is False
+
+
+def test_resolve_active_model_release_and_build_effective_meta(tmp_path: Path):
+    from optcg_opt.config import build_effective_meta, resolve_active_model_release
+
+    art = tmp_path / "artifacts"
+    (art / "models" / "model-v81-ppo").mkdir(parents=True)
+    (art / "models" / "model-v81-ppo" / "scorer-model.json").write_text("{}", encoding="utf-8")
+    (art / "manifest.json").write_text(
+        json.dumps({"modelRelease": "model-v81-ppo"}), encoding="utf-8"
+    )
+
+    assert resolve_active_model_release(art) == "model-v81-ppo"
+    assert resolve_active_model_release(art, "model-v74-ppo") == "model-v81-ppo"
+    assert resolve_active_model_release(art, "model-v90-ppo") == "model-v90-ppo"
+
+    # Invalid tag in manifest is rejected and falls back cleanly
+    (art / "manifest.json").write_text(
+        json.dumps({"modelRelease": "../../etc"}), encoding="utf-8"
+    )
+    assert resolve_active_model_release(art) == "model-v74-ppo"
+    assert resolve_active_model_release(art, "model-v74-ppo") == "model-v74-ppo"
+
+    # Corrupt JSON manifest falls back cleanly
+    (art / "manifest.json").write_text("{corrupt", encoding="utf-8")
+    assert resolve_active_model_release(art) == "model-v74-ppo"
+
+    # build_effective_meta keeps explicit custom same-leader opponent while dropping catalog one
+    opps = [
+        MetaOpponent(id="OP18-060#0", name="Catalog Self", leader="OP18-060", weight=0.3),
+        MetaOpponent(
+            id="CUSTOM:self-tech",
+            name="Custom Self Tech",
+            leader="OP18-060",
+            weight=0.2,
+            cards={"OP18-065": 4},
+        ),
+        MetaOpponent(id="OP13-004#0", name="Sabo", leader="OP13-004", weight=0.5),
+    ]
+    eff = build_effective_meta(
+        opps,
+        leader_id="OP18-060",
+        include_mirror=False,
+        mirror_weight=0.0,
+        mirror_cards=None,
+    )
+    eff_ids = {o.id for o in eff}
+    assert "CUSTOM:self-tech" in eff_ids
+    assert "OP13-004#0" in eff_ids
+    assert "OP18-060#0" not in eff_ids
+
+
+def test_setup_engine_download_file_verifies_size_and_cleans_tmp(tmp_path: Path):
+    dest = tmp_path / "scorer-model.json"
+    tmp_file = dest.with_suffix(dest.suffix + ".tmp")
+
+    def fake_stream_get(url: str, **kwargs: Any) -> MagicMock:
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.iter_content.return_value = [b"12345"]
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    with (
+        patch.object(setup_engine.requests, "get", side_effect=fake_stream_get),
+        pytest.raises(RuntimeError, match="size mismatch"),
+    ):
+        setup_engine.download_file(
+            "https://github.com/daavoo/open-optcg/releases/download/model-v80-ppo/scorer-model.json",
+            dest,
+            expected_size=10,
+            headers={"Authorization": "Bearer secret"},
+        )
+    assert not dest.exists()
+    assert not tmp_file.exists()
+
+    seen_headers: list[Any] = []
+
+    def fake_stream_ok(url: str, **kwargs: Any) -> MagicMock:
+        seen_headers.append(kwargs.get("headers"))
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.iter_content.return_value = [b"0123456789"]
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    with patch.object(setup_engine.requests, "get", side_effect=fake_stream_ok):
+        setup_engine.download_file(
+            "https://github.com/daavoo/open-optcg/releases/download/model-v80-ppo/scorer-model.json",
+            dest,
+            expected_size=10,
+            headers={"Authorization": "Bearer secret"},
+        )
+    assert dest.read_bytes() == b"0123456789"
+    assert seen_headers[0] == {"Authorization": "Bearer secret"}
+
+    # Non-GitHub host strips Authorization header
+    dest2 = tmp_path / "other.json"
+    with patch.object(setup_engine.requests, "get", side_effect=fake_stream_ok):
+        setup_engine.download_file(
+            "https://example.com/other.json",
+            dest2,
+            expected_size=10,
+            headers={"Authorization": "Bearer secret", "Accept": "*/*"},
+        )
+    assert seen_headers[1] == {"Accept": "*/*"}
+

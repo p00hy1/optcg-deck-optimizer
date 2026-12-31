@@ -584,3 +584,111 @@ def test_multi_leader_dashboard_xss_and_unsafe_href(tmp_path: Path):
     assert data["leaders"][0]["dashboard_rel_path"] is None
     assert data["leaders"][1]["dashboard_rel_path"] is None
     assert XSS_SCRIPT in data["leaders"][0]["leader_name"]
+
+
+def test_single_dashboard_v2_sections_and_role_controls(tmp_path: Path):
+    payload = _sample_summary_payload()
+    payload["objective"] = "robust_core"
+    payload["search_mode"] = "hybrid_bandit"
+    payload["cvar_k"] = 3
+    payload["consistency_penalty"] = 0.015
+    payload["multi_variant_opponents"] = True
+    payload["resumed_from"] = "/tmp/drive/prior_op18_run"
+    payload["train_vs_blind"] = {
+        "train_wr": 0.62,
+        "blind_wr": 0.55,
+        "gap": 0.07,
+        "train_games": 128,
+        "blind_games": 128,
+        "seeds": 64,
+        "overfit_warning": True,
+    }
+    payload["opponent_audit"] = {
+        "specialist_count": 1,
+        "total_opponents": 2,
+        "all_specialists": False,
+        "rows": [
+            {
+                "opponent_id": "OP13-004#0",
+                "opponent_name": "Sabo (R/B)",
+                "leader": "OP13-004",
+                "weight": 0.6,
+                "has_specialist": True,
+                "champ_wr": 0.55,
+                "human_wr": 0.52,
+                "games": 64,
+                "status": "ok",
+            },
+            {
+                "opponent_id": "OP18-021#0",
+                "opponent_name": "Franky (G/P)",
+                "leader": "OP18-021",
+                "weight": 0.4,
+                "has_specialist": False,
+                "champ_wr": 0.80,
+                "human_wr": 0.79,
+                "games": 64,
+                "status": "no_specialist",
+            },
+        ],
+    }
+    payload["counter_adaptation"] = {
+        "tested": 1,
+        "rows": [
+            {
+                "opponent_id": "OP13-004#0",
+                "opponent_name": "Sabo (R/B)",
+                "leader": "OP13-004",
+                "before_wr": 0.58,
+                "after_wr": 0.51,
+                "delta_wr": -0.07,
+                "games": 32,
+            }
+        ],
+    }
+    payload["attribution_rows"][0]["role"] = "core"
+    payload["attribution_rows"][0]["role_label_zh"] = "核心 Core"
+    payload["attribution_rows"][0]["top_matchup"] = "Sabo (R/B)"
+    payload["attribution_rows"][0]["top_matchup_delta"] = 0.08
+    payload["attribution_rows"][1]["role"] = "tech"
+    payload["attribution_rows"][1]["role_label_zh"] = "特定對局 Tech"
+    payload["attribution_rows"][2]["role"] = "weak"
+    payload["attribution_rows"][2]["role_label_zh"] = "待調整 Weak"
+
+    out_path = tmp_path / "v2_dashboard.html"
+    generate_interactive_dashboard(payload, out_path, "1xOP18-060\n4xOP18-001\n")
+    html_text = out_path.read_text(encoding="utf-8")
+    _assert_offline_and_valid_html(html_text, out_path)
+    _assert_js_syntax_valid(html_text, tmp_path)
+
+    # V2 metadata pills
+    assert "hybrid_bandit" in html_text
+    assert "robust_core" in html_text
+    assert "cvar_k=3" in html_text
+    assert "penalty=0.015" in html_text
+    assert "multi-variant" in html_text
+    assert "prior_op18_run" in html_text
+
+    # Offline diagnostic sections rendered
+    assert "Blind Generalization" in html_text
+    assert "Overfit Warning" in html_text
+    assert "Opponent Strength Audit" in html_text
+    assert "Specialists: 1/2" in html_text
+    assert "no_specialist" in html_text
+    assert "Counter-Adaptation Stress Test" in html_text
+    assert "-7.00%" in html_text
+
+    # Card role filter pills and upgraded table headers
+    assert 'id="attr-role-filters"' in html_text
+    for role in ("all", "core", "flex", "tech", "weak"):
+        assert f'data-role="{role}"' in html_text
+    assert "Top Matchup" in html_text
+
+    # Embedded JSON contains v2 payloads and card role fields
+    data = _extract_json_payload(html_text, "dashboard-data")
+    assert data["train_vs_blind"]["overfit_warning"] is True
+    assert data["opponent_audit"]["specialist_count"] == 1
+    assert data["counter_adaptation"]["tested"] == 1
+    assert data["attribution_rows"][0]["role_label_zh"] == "核心 Core"
+    assert data["attribution_rows"][0]["top_matchup"] == "Sabo (R/B)"
+

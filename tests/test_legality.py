@@ -171,3 +171,128 @@ def test_meta_standard_yaml_and_presets_valid():
         p = load_preset(name, DEFAULT_PRESETS_PATH)
         assert p.name == name
         assert p.heldout_seeds > 0
+
+
+def test_repair_combined_constraints_stress_50_seeds():
+    cat = _catalog()
+    cases: list[tuple[str, ConstraintsConfig]] = [
+        ("OP18-060", ConstraintsConfig(min_2k_counters=12, min_copies_per_card=2)),
+        ("OP09-042", ConstraintsConfig(min_2k_counters=12, min_copies_per_card=2)),
+        ("OP18-060", ConstraintsConfig(min_2k_counters=12, max_unique_cards=14)),
+        ("OP09-042", ConstraintsConfig(min_2k_counters=12, max_unique_cards=14)),
+        (
+            "OP18-060",
+            ConstraintsConfig(
+                min_2k_counters=12,
+                min_copies_per_card=2,
+                max_unique_cards=14,
+                locked_cards={"OP18-083": 4},
+            ),
+        ),
+        ("OP18-060", ConstraintsConfig(max_non_counters=8)),
+        ("OP09-042", ConstraintsConfig(max_non_counters=8)),
+        ("OP09-042", ConstraintsConfig(max_non_counters=10, max_unique_cards=14)),
+        (
+            "OP18-060",
+            ConstraintsConfig(
+                min_copies_per_card=2,
+                max_unique_cards=14,
+                max_non_counters=10,
+                min_2k_counters=12,
+            ),
+        ),
+        (
+            "OP09-042",
+            ConstraintsConfig(
+                min_copies_per_card=2,
+                max_unique_cards=14,
+                max_non_counters=10,
+                min_2k_counters=12,
+            ),
+        ),
+    ]
+    for leader_id, constraints in cases:
+        validator = DeckValidator(cat, constraints=constraints)
+        pool = validator.legal_pool(leader_id)
+        for seed in range(50):
+            rng = random.Random(1000 + seed)
+            deck = validator.sample_random_deck(leader_id, rng, pool=pool)
+            errs = validator.validate(deck)
+            assert errs == [], (
+                f"Failed {leader_id} seed={seed} constraints={constraints}: {errs}"
+            )
+
+
+def test_repair_upfront_feasibility_value_errors():
+    import pytest
+
+    cat = _catalog()
+    # OP09-042 has no copy_limit != 4 cards -> min_copies_per_card=4 is infeasible
+    v_op09_base = DeckValidator(cat)
+    pool_op09 = v_op09_base.legal_pool("OP09-042")
+    if all(c.copy_limit == 4 for c in pool_op09):
+        v_infeas = DeckValidator(cat, constraints=ConstraintsConfig(min_copies_per_card=4))
+        with pytest.raises(ValueError, match="mathematically infeasible"):
+            v_infeas.repair("OP09-042", {}, random.Random(1), pool=pool_op09)
+    else:
+        # Fallback: construct a synthetic pool containing only copy_limit=4 cards
+        four_only = [c for c in pool_op09 if c.copy_limit == 4]
+        v_infeas = DeckValidator(cat, constraints=ConstraintsConfig(min_copies_per_card=4))
+        with pytest.raises(ValueError, match="mathematically infeasible"):
+            v_infeas.repair("OP09-042", {}, random.Random(1), pool=four_only)
+
+    # min_copies_per_card=5 exceeds 4-copy limit
+    v_five = DeckValidator(cat, constraints=ConstraintsConfig(min_copies_per_card=5))
+    with pytest.raises(ValueError, match="min_copies_per_card=5"):
+        v_five.repair("OP09-042", {}, random.Random(1))
+
+    # Locked card exceeding copy_limit raises ValueError instead of silently clamping
+    v_over = DeckValidator(cat, constraints=ConstraintsConfig(locked_cards={"OP18-064": 5}))
+    with pytest.raises(ValueError, match="copy_limit"):
+        v_over.repair("OP18-060", {}, random.Random(1))
+
+    # Locked cards forming a banned pair raise ValueError
+    assert ("OP07-115", "EB04-058") in cat.banned_pairs or ("EB04-058", "OP07-115") in cat.banned_pairs
+    # Pick a leader whose pool includes both cards of a banned pair, or verify with synthetic catalog
+    pair_a, pair_b = cat.banned_pairs[0]
+    from optcg_opt.legality import CardInfo
+
+    def _mk(cn: str, cat_name: str = "character") -> CardInfo:
+        return CardInfo(
+            card_number=cn,
+            name=cn,
+            category=cat_name,
+            cost=2 if cat_name != "leader" else None,
+            power=3000,
+            counter=1000 if cat_name != "leader" else None,
+            colors=("Red",),
+            types=("Test",),
+            attribute="Strike",
+            keywords=(),
+            don_requirement=0,
+            has_trigger=False,
+            copy_limit=4,
+            standard_legal=True,
+            standard_reason="",
+            banned=False,
+            event_restricted=False,
+            deck_type_restriction="",
+            deck_event_cost_limit=None,
+            deck_cost_limit=None,
+        )
+
+    syn_cards = {"L-SYN": _mk("L-SYN", "leader"), pair_a: _mk(pair_a), pair_b: _mk(pair_b)}
+    for i in range(15):
+        cn = f"S-{i:03d}"
+        syn_cards[cn] = _mk(cn)
+    syn_cat = CardCatalog(syn_cards, frozenset(), ((pair_a, pair_b),), {}, [])
+    v_pair = DeckValidator(syn_cat, constraints=ConstraintsConfig(locked_cards={pair_a: 1, pair_b: 1}))
+    with pytest.raises(ValueError, match="banned pair"):
+        v_pair.repair("L-SYN", {}, random.Random(1))
+
+    # Locked card conflicting with leader raises ValueError
+    syn_cat_ldr = CardCatalog(syn_cards, frozenset(), (("L-SYN", pair_a),), {}, [])
+    v_ldr_pair = DeckValidator(syn_cat_ldr, constraints=ConstraintsConfig(locked_cards={pair_a: 1}))
+    with pytest.raises(ValueError, match="banned pair"):
+        v_ldr_pair.repair("L-SYN", {}, random.Random(1))
+

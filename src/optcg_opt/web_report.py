@@ -1147,8 +1147,18 @@ function initMatchupSorting() {
   });
 }
 
+function roleBadgeClass(role) {
+  const key = String(role || "").toLowerCase();
+  if (key === "core") return "pill pill-pos";
+  if (key === "tech") return "pill pill-purple";
+  if (key === "weak") return "pill pill-neg";
+  if (key === "flex") return "pill pill-accent";
+  return "pill muted";
+}
+
 let attrSort = { col: "ablation_delta_wr", dir: "desc" };
 let attrQuery = "";
+let attrRoleFilter = "all";
 function renderAttribution() {
   const tbody = document.getElementById("attr-tbody");
   const countEl = document.getElementById("attr-count");
@@ -1157,16 +1167,22 @@ function renderAttribution() {
   const allRows = DATA.attribution_rows || [];
   const q = attrQuery.trim().toLowerCase();
   const rows = allRows.filter((r) => {
+    if (attrRoleFilter !== "all") {
+      if (String(r.role || "").toLowerCase() !== attrRoleFilter) return false;
+    }
     if (!q) return true;
     return (
       String(r.card_id || "").toLowerCase().includes(q) ||
       String(r.name || "").toLowerCase().includes(q) ||
-      String(r.category || "").toLowerCase().includes(q)
+      String(r.category || "").toLowerCase().includes(q) ||
+      String(r.role || "").toLowerCase().includes(q) ||
+      String(r.role_label_zh || "").toLowerCase().includes(q) ||
+      String(r.top_matchup || "").toLowerCase().includes(q)
     );
   });
 
   if (countEl) countEl.textContent = `Showing ${rows.length} / ${allRows.length} cards`;
-  const numericCols = new Set(["copies", "ablation_delta_wr", "ablation_z", "opening_wr", "drawn_wr", "played_wr", "play_rate"]);
+  const numericCols = new Set(["copies", "ablation_delta_wr", "ablation_z", "top_matchup_delta", "opening_wr", "drawn_wr", "played_wr", "play_rate"]);
   rows.sort((a, b) => compareVals(a[attrSort.col], b[attrSort.col], attrSort.dir, numericCols.has(attrSort.col)));
   hdrs.forEach((th) => {
     const arrow = th.querySelector(".sort-arrow");
@@ -1176,7 +1192,8 @@ function renderAttribution() {
 
   tbody.textContent = "";
   if (!rows.length) {
-    tbody.appendChild(el("tr", null, [el("td", { colSpan: "10", className: "muted", textContent: q ? "No cards match your filter." : "No card attribution rows available." })]));
+    const filtered = Boolean(q) || attrRoleFilter !== "all";
+    tbody.appendChild(el("tr", null, [el("td", { colSpan: "12", className: "muted", textContent: filtered ? "No cards match your filter." : "No card attribution rows available." })]));
     return;
   }
 
@@ -1185,14 +1202,36 @@ function renderAttribution() {
     const abCls = typeof abVal === "number" ? (abVal > 0 ? "pos" : abVal < 0 ? "neg" : "muted") : "muted";
     const abTitle = r.ablation_replacement ? `Replaced 1× with ${r.ablation_replacement}` : "";
     const playPct = typeof r.play_rate === "number" && Number.isFinite(r.play_rate) ? Math.max(0, Math.min(100, r.play_rate * 100)) : 0;
+
+    const roleText = r.role_label_zh || r.role || "";
+    const roleCell = el("td", null, [
+      roleText ? el("span", { className: roleBadgeClass(r.role), textContent: String(roleText) }) : el("span", { className: "muted", textContent: "—" }),
+    ]);
+
+    const topName = r.top_matchup ? String(r.top_matchup) : "";
+    const topD = r.top_matchup_delta;
+    let topCell;
+    if (topName) {
+      const topChildren = [document.createTextNode(topName)];
+      if (typeof topD === "number" && Number.isFinite(topD)) {
+        topChildren.push(" ");
+        topChildren.push(el("span", { className: topD > 0 ? "pos mono" : topD < 0 ? "neg mono" : "muted mono", textContent: `(${fmtPct(topD, 1, true)})` }));
+      }
+      topCell = el("td", null, topChildren);
+    } else {
+      topCell = el("td", { className: "muted", textContent: "—" });
+    }
+
     tbody.appendChild(
       el("tr", null, [
         el("td", { className: "mono", textContent: r.card_id || "" }),
         el("td", { textContent: r.name || "" }),
         el("td", { className: "muted", textContent: r.category || "—" }),
+        roleCell,
         el("td", { className: "num mono", textContent: String(r.copies ?? 0) }),
         el("td", { className: `num mono ${abCls}`, title: abTitle, textContent: fmtPct(abVal, 2, true) }),
         el("td", { className: "num mono", textContent: fmtZ(r.ablation_z) }),
+        topCell,
         el("td", { className: "num mono", textContent: fmtPct(r.opening_wr, 1) }),
         el("td", { className: "num mono", textContent: fmtPct(r.drawn_wr, 1) }),
         el("td", { className: "num mono", textContent: fmtPct(r.played_wr, 1) }),
@@ -1217,11 +1256,21 @@ function initAttributionControls() {
       renderAttribution();
     });
   }
+  const filterBtns = document.querySelectorAll("#attr-role-filters button[data-role]");
+  filterBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      attrRoleFilter = String(btn.dataset.role || "all").toLowerCase();
+      filterBtns.forEach((b) => {
+        b.classList.toggle("btn-primary", b === btn);
+      });
+      renderAttribution();
+    });
+  });
   document.querySelectorAll("#attr-table th.sortable").forEach((th) => {
     th.addEventListener("click", () => {
       const col = th.dataset.col;
       if (attrSort.col === col) attrSort.dir = attrSort.dir === "desc" ? "asc" : "desc";
-      else attrSort = { col, dir: col === "card_id" || col === "name" || col === "category" ? "asc" : "desc" };
+      else attrSort = { col, dir: col === "card_id" || col === "name" || col === "category" || col === "role_label_zh" ? "asc" : "desc" };
       renderAttribution();
     });
   });
@@ -1837,6 +1886,20 @@ def generate_interactive_dashboard(
     human_val = validation.get("human_baseline") or None
     vs_h = validation.get("vs_human_paired") or None
     replays = validation.get("replays") or []
+    train_vs_blind = summary_payload.get("train_vs_blind")
+    if train_vs_blind is None:
+        train_vs_blind = validation.get("train_vs_blind")
+    opponent_audit = summary_payload.get("opponent_audit")
+    if opponent_audit is None:
+        opponent_audit = validation.get("opponent_audit")
+    counter_adaptation = summary_payload.get("counter_adaptation")
+    if counter_adaptation is None:
+        counter_adaptation = validation.get("counter_adaptation")
+    search_mode = str(summary_payload.get("search_mode") or "")
+    cvar_k = summary_payload.get("cvar_k")
+    consistency_penalty = _safe_float(summary_payload.get("consistency_penalty"))
+    multi_variant_opponents = summary_payload.get("multi_variant_opponents")
+    resumed_from = summary_payload.get("resumed_from")
     human_diff = summary_payload.get("human_diff") or {}
     ppo_cycles = summary_payload.get("ppo_cycles") or []
     polish_log = summary_payload.get("polish_log") or []
@@ -1906,9 +1969,153 @@ def generate_interactive_dashboard(
     extra_badges = []
     if format_name:
         extra_badges.append(f'<span class="pill pill-purple">{_esc(format_name)}</span>')
+    if search_mode:
+        extra_badges.append(f'<span class="pill">{_esc(search_mode)}</span>')
     if objective:
         extra_badges.append(f'<span class="pill pill-accent">{_esc(objective)}</span>')
+    if objective == "robust_core":
+        if cvar_k is not None:
+            extra_badges.append(f'<span class="pill mono">cvar_k={_safe_int(cvar_k)}</span>')
+        if consistency_penalty is not None:
+            extra_badges.append(f'<span class="pill mono">penalty={consistency_penalty:.3f}</span>')
+    if multi_variant_opponents is not None:
+        mv_lbl = "multi-variant" if multi_variant_opponents else "single-variant"
+        extra_badges.append(f'<span class="pill">{_esc(mv_lbl)}</span>')
+    if resumed_from:
+        rf_base = Path(str(resumed_from)).name or str(resumed_from)
+        extra_badges.append(
+            f'<span class="pill pill-warn mono" title="{_esc(resumed_from)}">resumed: {_esc(rf_base)}</span>'
+        )
     extra_badges_html = " ".join(extra_badges)
+
+    # Optional v2 offline diagnostic sections
+    blind_html = ""
+    if isinstance(train_vs_blind, dict):
+        tvb_train = _fmt_pct_val(train_vs_blind.get("train_wr"), decimals=2)
+        tvb_blind = _fmt_pct_val(train_vs_blind.get("blind_wr"), decimals=2)
+        tvb_gap_val = _safe_float(train_vs_blind.get("gap"))
+        tvb_gap = _fmt_pct_val(tvb_gap_val, decimals=2, signed=True)
+        tvb_gap_cls = (
+            "neg"
+            if (tvb_gap_val is not None and tvb_gap_val >= 0.05)
+            else ("pos" if (tvb_gap_val is not None and tvb_gap_val <= 0.0) else "")
+        )
+        tvb_train_games = _safe_int(train_vs_blind.get("train_games"), 0)
+        tvb_blind_games = _safe_int(train_vs_blind.get("blind_games"), 0)
+        is_overfit = bool(train_vs_blind.get("overfit_warning")) or (
+            tvb_gap_val is not None and tvb_gap_val >= 0.05
+        )
+        overfit_badge = (
+            '<span class="pill pill-neg">Overfit Warning (≥5%)</span>'
+            if is_overfit
+            else '<span class="pill pill-pos">Generalization OK</span>'
+        )
+        blind_html = (
+            '<section class="card" id="blind-generalization">'
+            '<div class="section-head"><div>'
+            '<h2 class="section-title">Blind Generalization</h2>'
+            '<div class="section-sub">Paired comparison between seen train opponent lists and held-out blind variants.</div>'
+            f'</div>{overfit_badge}</div>'
+            '<div class="kpi-grid">'
+            '<div class="kpi-box"><div class="kpi-label">Train Variants WR</div>'
+            f'<div class="kpi-value">{_esc(tvb_train)}</div>'
+            f'<div class="kpi-meta">{tvb_train_games} games</div></div>'
+            '<div class="kpi-box"><div class="kpi-label">Blind Variants WR</div>'
+            f'<div class="kpi-value">{_esc(tvb_blind)}</div>'
+            f'<div class="kpi-meta">{tvb_blind_games} games</div></div>'
+            '<div class="kpi-box"><div class="kpi-label">Gap (Train − Blind)</div>'
+            f'<div class="kpi-value {tvb_gap_cls}">{_esc(tvb_gap)}</div>'
+            '<div class="kpi-meta">Threshold: +5.0% warning</div></div>'
+            '<div class="kpi-box"><div class="kpi-label">Status</div>'
+            f'<div class="kpi-value" style="font-size:18px; padding-top:4px;">{overfit_badge}</div>'
+            f'<div class="kpi-meta">Seeds: {_safe_int(train_vs_blind.get("seeds"), tvb_train_games)}</div></div>'
+            "</div></section>"
+        )
+
+    audit_html = ""
+    if isinstance(opponent_audit, dict) and (
+        opponent_audit.get("rows") or opponent_audit.get("total_opponents")
+    ):
+        audit_rows = opponent_audit.get("rows") or []
+        spec_cnt = _safe_int(opponent_audit.get("specialist_count"), 0)
+        tot_opps = _safe_int(opponent_audit.get("total_opponents"), len(audit_rows))
+        spec_cls = "pill-pos" if opponent_audit.get("all_specialists") else "pill-warn"
+        status_cls_map = {
+            "ok": "pill-pos",
+            "no_specialist": "pill-warn",
+            "weak_opponent_warning": "pill-warn",
+            "hard_matchup": "pill-neg",
+        }
+        audit_trs: list[str] = []
+        for row in audit_rows:
+            if not isinstance(row, dict):
+                continue
+            status_val = str(row.get("status") or "ok")
+            st_cls = status_cls_map.get(status_val, "")
+            spec_pill = (
+                '<span class="pill pill-pos">Yes</span>'
+                if row.get("has_specialist")
+                else '<span class="pill pill-warn">No</span>'
+            )
+            wt_val = _safe_float(row.get("weight"))
+            audit_trs.append(
+                "<tr>"
+                f"<td>{_esc(row.get('opponent_name') or row.get('opponent_id') or '')} "
+                f'<span class="mono muted" style="font-size:11.5px;">{_esc(row.get("opponent_id") or "")}</span></td>'
+                f'<td class="mono">{_esc(row.get("leader") or "")}</td>'
+                f'<td class="num mono">{_esc(_fmt_pct_val(wt_val, 1))}</td>'
+                f"<td>{spec_pill}</td>"
+                f'<td class="num mono">{_esc(_fmt_pct_val(row.get("champ_wr"), 1))}</td>'
+                f'<td class="num mono">{_esc(_fmt_pct_val(row.get("human_wr"), 1))}</td>'
+                f'<td class="num mono">{_safe_int(row.get("games"), 0)}</td>'
+                f'<td><span class="pill {st_cls}">{_esc(status_val)}</span></td>'
+                "</tr>"
+            )
+        audit_html = (
+            '<section class="card" id="opponent-audit">'
+            '<div class="section-head"><div>'
+            '<h2 class="section-title">Opponent Strength Audit</h2>'
+            '<div class="section-sub">Specialist adapter coverage and baseline opponent strength diagnostics.</div>'
+            f'</div><span class="pill {spec_cls} mono">Specialists: {spec_cnt}/{tot_opps}</span></div>'
+            '<div class="table-wrap"><table><thead><tr>'
+            '<th>Opponent</th><th>Leader</th><th class="num">Weight</th><th>Specialist</th>'
+            '<th class="num">Champ WR</th><th class="num">Human WR</th><th class="num">Games</th><th>Status</th>'
+            f'</tr></thead><tbody>{"".join(audit_trs)}</tbody></table></div></section>'
+        )
+
+    counter_adapt_html = ""
+    if isinstance(counter_adaptation, dict) and (
+        counter_adaptation.get("rows") or counter_adaptation.get("tested", 0)
+    ):
+        ca_rows = counter_adaptation.get("rows") or []
+        ca_trs: list[str] = []
+        for row in ca_rows:
+            if not isinstance(row, dict):
+                continue
+            ca_d = _safe_float(row.get("delta_wr"))
+            ca_cls = "pos" if (ca_d or 0) > 0 else ("neg" if (ca_d or 0) < 0 else "muted")
+            ca_trs.append(
+                "<tr>"
+                f"<td>{_esc(row.get('opponent_name') or row.get('opponent_id') or '')} "
+                f'<span class="mono muted" style="font-size:11.5px;">{_esc(row.get("opponent_id") or "")}</span></td>'
+                f'<td class="mono">{_esc(row.get("leader") or "")}</td>'
+                f'<td class="num mono">{_esc(_fmt_pct_val(row.get("before_wr"), 1))}</td>'
+                f'<td class="num mono">{_esc(_fmt_pct_val(row.get("after_wr"), 1))}</td>'
+                f'<td class="num mono {ca_cls}">{_esc(_fmt_pct_val(ca_d, 2, signed=True))}</td>'
+                f'<td class="num mono">{_safe_int(row.get("games"), 0)}</td>'
+                "</tr>"
+            )
+        counter_adapt_html = (
+            '<section class="card" id="counter-adaptation">'
+            '<div class="section-head"><div>'
+            '<h2 class="section-title">Counter-Adaptation Stress Test</h2>'
+            '<div class="section-sub">Champion win rate before and after opponents receive targeted PPO counter-training.</div>'
+            f'</div><span class="pill mono">Tested: {_safe_int(counter_adaptation.get("tested"), len(ca_rows))}</span></div>'
+            '<div class="table-wrap"><table><thead><tr>'
+            '<th>Opponent</th><th>Leader</th><th class="num">Before WR</th>'
+            '<th class="num">After WR</th><th class="num">ΔWR</th><th class="num">Games</th>'
+            f'</tr></thead><tbody>{"".join(ca_trs)}</tbody></table></div></section>'
+        )
 
     # Optional Stage-2 PPO cycles + Polish log card
     training_log_html = ""
@@ -1967,6 +2174,9 @@ def generate_interactive_dashboard(
         "champion_profile": champion_profile,
         "human_profile": human_diff.get("human_profile"),
         "human_diff": human_diff,
+        "train_vs_blind": train_vs_blind,
+        "opponent_audit": opponent_audit,
+        "counter_adaptation": counter_adaptation,
         "replays": replays,
     }
     embedded_json = _safe_json_for_script(embedded)
@@ -2050,6 +2260,8 @@ def generate_interactive_dashboard(
       </div>
     </section>
 
+    {blind_html}
+
     <section class="card" id="decklist">
       <div class="section-head">
         <div>
@@ -2108,6 +2320,10 @@ def generate_interactive_dashboard(
       </div>
     </section>
 
+    {audit_html}
+
+    {counter_adapt_html}
+
     <section class="card" id="charts">
       <div class="section-head">
         <div>
@@ -2164,9 +2380,16 @@ def generate_interactive_dashboard(
       <div class="section-head">
         <div>
           <h2 class="section-title">Card Attribution &amp; Ablation</h2>
-          <div class="section-sub">Search by Card ID, Name, or Category. Click any numeric header to sort.</div>
+          <div class="section-sub">Filter by role or search by Card ID, Name, Category, or Matchup. Click headers to sort.</div>
         </div>
         <div class="toolbar">
+          <div id="attr-role-filters" class="pill-row" role="group" aria-label="Filter by card role">
+            <button type="button" class="btn btn-sm btn-primary" data-role="all">All</button>
+            <button type="button" class="btn btn-sm" data-role="core">Core</button>
+            <button type="button" class="btn btn-sm" data-role="flex">Flex</button>
+            <button type="button" class="btn btn-sm" data-role="tech">Tech</button>
+            <button type="button" class="btn btn-sm" data-role="weak">Weak</button>
+          </div>
           <input id="attr-search" class="search-input" type="search" placeholder="Filter card ID, name, or category…" aria-label="Filter card attribution">
           <span id="attr-count" class="pill mono">0 cards</span>
         </div>
@@ -2178,9 +2401,11 @@ def generate_interactive_dashboard(
               <th class="sortable" data-col="card_id">Card ID<span class="sort-arrow">⇅</span></th>
               <th class="sortable" data-col="name">Name<span class="sort-arrow">⇅</span></th>
               <th class="sortable" data-col="category">Category<span class="sort-arrow">⇅</span></th>
+              <th class="sortable" data-col="role_label_zh">Role<span class="sort-arrow">⇅</span></th>
               <th class="sortable num" data-col="copies">Qty<span class="sort-arrow">⇅</span></th>
               <th class="sortable num" data-col="ablation_delta_wr">Ablation ΔWR<span class="sort-arrow">▼</span></th>
               <th class="sortable num" data-col="ablation_z">z<span class="sort-arrow">⇅</span></th>
+              <th class="sortable" data-col="top_matchup_delta">Top Matchup<span class="sort-arrow">⇅</span></th>
               <th class="sortable num" data-col="opening_wr">Open WR<span class="sort-arrow">⇅</span></th>
               <th class="sortable num" data-col="drawn_wr">Drawn WR<span class="sort-arrow">⇅</span></th>
               <th class="sortable num" data-col="played_wr">Played WR<span class="sort-arrow">⇅</span></th>

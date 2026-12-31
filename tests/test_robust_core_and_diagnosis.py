@@ -305,7 +305,7 @@ def test_run_ga_search_robust_core_and_early_elimination():
     # Stage 0 evaluated 8 decks; keep_cap = 4, but decks 2 & 3 are > 2.5 SE behind top -> only elites (2) survive!
     assert seen_round_sizes == [8, 2]
 
-    # Verify early elimination skips pruning when SE is 0 and never drops below elites.
+    # Verify early elimination still triggers when SE is 0 via Laplace-smoothed SE floor.
     seen_zero_se: list[int] = []
 
     class ZeroSEEvaluator:
@@ -314,8 +314,8 @@ def test_run_ga_search_robust_core_and_early_elimination():
             return [
                 _make_eval_result(
                     d,
-                    0.90 if d.fingerprint() == top_fp else 0.10,
-                    [("opp1", 9 if d.fingerprint() == top_fp else 1, 10, False)],
+                    1.0 if d.fingerprint() == top_fp else 0.0,
+                    [("opp1", 10 if d.fingerprint() == top_fp else 0, 10, False)],
                     weighted_se=0.0,
                 )
                 for d in decks
@@ -336,7 +336,7 @@ def test_run_ga_search_robust_core_and_early_elimination():
         initial_decks=seed_decks,
         objective="robust_core",
     )
-    assert seen_zero_se == [8, 4]
+    assert seen_zero_se == [8, 2]
 
 
 def test_polish_bench_expanded_and_robust_core():
@@ -637,3 +637,236 @@ def test_compare_run_summaries():
     by_opp = {r["opponent_id"]: r for r in cmp["matchup_deltas"]}
     assert math.isclose(by_opp["opp1"]["delta_wr"], -0.05)
     assert math.isclose(by_opp["opp2"]["delta_wr"], 0.25)
+
+
+def test_polish_block_swaps_under_min_copies_2():
+    from optcg_opt.config import ConstraintsConfig
+
+    _cat, _base_v = _make_synthetic_catalog(20)
+    validator = DeckValidator(
+        _cat,
+        constraints=ConstraintsConfig(min_copies_per_card=2, max_unique_cards=14),
+    )
+    # 12x4 + 1x2 = 50 cards (13 unique); bench starts at OP18-014
+    start_counts = {f"OP18-{i:03d}": 4 for i in range(1, 13)}
+    start_counts["OP18-013"] = 2
+    start_deck = Deck("L-001", start_counts)
+    assert validator.validate(start_deck) == []
+    ranked_pool = [f"OP18-{i:03d}" for i in range(14, 21)] + [
+        f"OP18-{i:03d}" for i in range(1, 14)
+    ]
+
+    seen_bench_adds: list[Deck] = []
+
+    class BenchWinEvaluator:
+        def evaluate_many(
+            self, decks: list[Deck], n_seeds: int, seed_prefix: str, **kwargs
+        ) -> list[EvalResult]:
+            out: list[EvalResult] = []
+            for d in decks:
+                assert validator.validate(d) == []
+                if d.cards.get("OP18-014", 0) >= 2:
+                    seen_bench_adds.append(d)
+                    outcomes = {f"opp1|{g}|p1": 1 for g in range(8)}
+                    out.append(
+                        _make_eval_result(
+                            d, 1.0, [("opp1", 8, 8, False)], per_game_outcomes=outcomes
+                        )
+                    )
+                else:
+                    outcomes = {f"opp1|{g}|p1": 0 for g in range(8)}
+                    out.append(
+                        _make_eval_result(
+                            d, 0.0, [("opp1", 0, 8, False)], per_game_outcomes=outcomes
+                        )
+                    )
+            return out
+
+    final_deck, log = run_coordinate_polish(
+        start_deck=start_deck,
+        evaluator=BenchWinEvaluator(),  # type: ignore[arg-type]
+        validator=validator,
+        ranked_pool=ranked_pool,
+        max_steps=1,
+        polish_seeds=4,
+        seed_prefix="polish-block",
+        objective="weighted",
+    )
+    assert seen_bench_adds, "Expected block-swap neighbors introducing OP18-014"
+    assert validator.validate(final_deck) == []
+    assert final_deck.cards.get("OP18-014", 0) >= 2
+    assert log[0]["accepted"] is True
+    assert log[0]["n_pairs"] == 8
+
+    # Also verify a 2-of unlocked card can be dropped completely when min_copies_per_card=2
+    full_14 = {f"OP18-{i:03d}": 4 for i in range(1, 12)}
+    full_14["OP18-012"] = 2
+    full_14["OP18-013"] = 2
+    full_14["OP18-015"] = 2
+    deck_14 = Deck("L-001", full_14)
+    assert validator.validate(deck_14) == []
+    dropped_2of: list[Deck] = []
+
+    class Drop2OfEvaluator:
+        def evaluate_many(
+            self, decks: list[Deck], n_seeds: int, seed_prefix: str, **kwargs
+        ) -> list[EvalResult]:
+            for d in decks[1:]:
+                assert validator.validate(d) == []
+                if "OP18-013" not in d.cards and d.cards.get("OP18-014", 0) == 2:
+                    dropped_2of.append(d)
+            return [
+                _make_eval_result(
+                    d,
+                    0.5,
+                    [("opp1", 2, 4, False)],
+                    per_game_outcomes={f"opp1|{g}|p1": g % 2 for g in range(4)},
+                )
+                for d in decks
+            ]
+
+    run_coordinate_polish(
+        start_deck=deck_14,
+        evaluator=Drop2OfEvaluator(),  # type: ignore[arg-type]
+        validator=validator,
+        ranked_pool=ranked_pool,
+        max_steps=1,
+        polish_seeds=2,
+        seed_prefix="polish-drop2",
+        max_neighbors_per_step=120,
+        objective="weighted",
+    )
+    assert dropped_2of, "Expected block swap dropping 2-of OP18-013 for bench OP18-014"
+
+
+def test_polish_rejects_one_pair_fluke():
+    _cat, validator = _make_synthetic_catalog(20)
+    start_counts = {f"OP18-{i:03d}": 4 for i in range(1, 13)}
+    start_counts["OP18-013"] = 2
+    start_deck = Deck("L-001", start_counts)
+    ranked_pool = [f"OP18-{i:03d}" for i in range(14, 21)]
+
+    class OnePairFlukeEvaluator:
+        def evaluate_many(
+            self, decks: list[Deck], n_seeds: int, seed_prefix: str, **kwargs
+        ) -> list[EvalResult]:
+            out: list[EvalResult] = []
+            for idx, d in enumerate(decks):
+                val = 0 if idx == 0 else 1
+                out.append(
+                    _make_eval_result(
+                        d,
+                        float(val),
+                        [("opp1", val, 1, False)],
+                        per_game_outcomes={"opp1|0|p1": val},
+                    )
+                )
+            return out
+
+    for obj in ("weighted", "robust_core"):
+        final_deck, log = run_coordinate_polish(
+            start_deck=start_deck,
+            evaluator=OnePairFlukeEvaluator(),  # type: ignore[arg-type]
+            validator=validator,
+            ranked_pool=ranked_pool,
+            max_steps=1,
+            polish_seeds=1,
+            seed_prefix=f"fluke-{obj}",
+            objective=obj,
+        )
+        assert final_deck.fingerprint() == start_deck.fingerprint()
+        assert log[0]["n_pairs"] == 1
+        assert math.isinf(log[0]["z_score"])
+        assert log[0]["accepted"] is False
+
+
+def test_ablation_constrained_and_skips_banned_replacement():
+    from optcg_opt.config import ConstraintsConfig
+
+    cat, _base_v = _make_synthetic_catalog(20)
+    validator = DeckValidator(
+        cat,
+        constraints=ConstraintsConfig(
+            min_copies_per_card=2,
+            max_unique_cards=14,
+            banned_cards=["OP18-019"],
+        ),
+    )
+    counts = {f"OP18-{i:03d}": 4 for i in range(1, 13)}
+    counts["OP18-013"] = 2
+    deck = Deck("L-001", counts)
+    assert validator.validate(deck) == []
+
+    class DummyAbEval:
+        def evaluate_many(
+            self, decks: list[Deck], total_seeds: int, seed_prefix: str, **kwargs
+        ) -> list[EvalResult]:
+            return [
+                _make_eval_result(
+                    d,
+                    0.5,
+                    [("opp1", 2, 4, False)],
+                    per_game_outcomes={f"opp1|{g}|p1": g % 2 for g in range(4)},
+                )
+                for d in decks
+            ]
+
+    analyzer = AblationAnalyzer(DummyAbEval(), validator)  # type: ignore[arg-type]
+    # OP18-019 is user-banned and first in ranked_pool; must skip to OP18-020.
+    entries = analyzer.analyze(deck, ["OP18-019", "OP18-020"], total_seeds=2, top_n=13)
+    assert len(entries) == 13
+    assert all(e.replacement_id == "OP18-020" for e in entries)
+
+
+def test_compare_run_summaries_train_vs_blind_and_leaders():
+    cat = CardCatalog({"C-1": _make_card("C-1")}, frozenset(), (), {}, [])
+    summary_a = {
+        "leader": "OP18-060",
+        "champion_cards": {"C-1": 4},
+        "train_vs_blind": {"blind_wr": 0.61},
+        "blind_wr": 0.11,  # legacy key should be overridden by train_vs_blind.blind_wr
+    }
+    summary_b = {
+        "leader": "OP09-042",
+        "champion_cards": {"C-1": 4},
+        "validation": {
+            "train_vs_blind": {"blind_wr": 0.57},
+            "blind_generalization": {"weighted_wr": 0.22},
+        },
+    }
+    cmp = compare_run_summaries(summary_a, summary_b, cat)
+    assert cmp["leader_a"] == "OP18-060"
+    assert cmp["leader_b"] == "OP09-042"
+    assert math.isclose(cmp["blind_wr_a"], 0.61)
+    assert math.isclose(cmp["blind_wr_b"], 0.57)
+
+
+def test_atomic_write_json_sanitizes_non_finite_floats(tmp_path: Path):
+    import json
+
+    import pytest
+
+    from optcg_opt.search import atomic_write_json
+
+    out = tmp_path / "metrics.json"
+    atomic_write_json(
+        out,
+        {
+            "pos_inf": float("inf"),
+            "neg_inf": float("-inf"),
+            "nan_val": float("nan"),
+            "nested": [1, True, 2.5, {"z": float("inf"), "ok": "yes"}],
+        },
+    )
+
+    def _reject_constant(token: str) -> None:
+        raise ValueError(f"Non-RFC8259 constant: {token}")
+
+    parsed = json.loads(out.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+    assert parsed["pos_inf"] is None
+    assert parsed["neg_inf"] is None
+    assert parsed["nan_val"] is None
+    assert parsed["nested"] == [1, True, 2.5, {"z": None, "ok": "yes"}]
+    with pytest.raises(ValueError):
+        json.loads('{"x": Infinity}', parse_constant=_reject_constant)
+

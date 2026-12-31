@@ -18,7 +18,7 @@ from .analysis import paired_difference
 from .config import MetaOpponent, PPOLoRAConfig
 from .env import NativeRustEnv
 from .evaluator import PairedEvaluator
-from .legality import Deck
+from .legality import CardCatalog, Deck
 from .model import (
     CompactScorerPyTorch,
     LoadedPackMeta,
@@ -113,9 +113,9 @@ def _sample_sharp_action(
     n = len(probs)
     if n <= 1:
         return 0
+    clean = np.nan_to_num(np.asarray(probs, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     if rng.random() < greedy_prob or temperature <= 1e-4:
-        return int(np.argmax(probs))
-    clean = np.nan_to_num(probs.astype(np.float64), nan=0.0, posinf=1.0, neginf=0.0)
+        return int(np.argmax(clean))
     logits = np.log(np.clip(clean, 1e-12, 1.0)) / float(temperature)
     logits -= float(np.max(logits))
     exp_l = np.exp(logits)
@@ -861,6 +861,8 @@ def train_ppo_lora_pilot(
                         flush=True,
                     )
                     early_stopped = True
+                    if on_iter is not None and (it + 1) < cfg.iterations:
+                        on_iter(cfg.iterations, cfg.iterations, {**log_entry, "early_stopped": True})
                     break
             elif rollout_wr > best_rollout_wr:
                 best_rollout_wr = rollout_wr
@@ -911,7 +913,7 @@ def train_ppo_lora_pilot(
             for k, v in or_.per_game_outcomes.items():
                 merged_old[f"d{idx}|{k}"] = v
         diff = paired_difference(merged_new, merged_old)
-        promoted = diff.delta >= 0.0
+        promoted = diff.n_pairs > 0 and diff.delta >= 0.0
 
         promoted_adapter_path: str | None = None
         if promoted:
@@ -959,6 +961,44 @@ def train_ppo_lora_pilot(
             torch.cuda.empty_cache()
 
 
+def _resolve_opponent_cards(
+    opp: MetaOpponent,
+    env: NativeRustEnv,
+    catalog: CardCatalog,
+) -> dict[str, int] | None:
+    """Resolve an opponent's decklist from explicit cards, variants, env assets, or catalog."""
+    if opp.cards:
+        return dict(opp.cards)
+    if opp.variant_decks and opp.variant_decks[0]:
+        return dict(opp.variant_decks[0])
+    assets = env.assets()
+    assets_decks = assets.get("decks", {}) if isinstance(assets, dict) else {}
+    entry = assets_decks.get(opp.id) if isinstance(assets_decks, dict) else None
+    if isinstance(entry, dict):
+        counts = entry.get("counts")
+        if isinstance(counts, dict) and counts:
+            resolved = {str(k).strip().upper(): int(v) for k, v in counts.items() if int(v) > 0}
+            if resolved:
+                return resolved
+        raw_cards = entry.get("cards")
+        if isinstance(raw_cards, dict) and raw_cards:
+            resolved = {str(k).strip().upper(): int(v) for k, v in raw_cards.items() if int(v) > 0}
+            if resolved:
+                return resolved
+        if isinstance(raw_cards, list) and raw_cards:
+            tallied: dict[str, int] = {}
+            for cid in raw_cards:
+                key = str(cid).strip().upper()
+                if key:
+                    tallied[key] = tallied.get(key, 0) + 1
+            if tallied:
+                return tallied
+    default_deck = catalog.default_community_deck(opp.leader)
+    if default_deck is not None and default_deck.cards:
+        return dict(default_deck.cards)
+    return None
+
+
 def run_counter_adaptation_stress_test(
     *,
     env: NativeRustEnv,
@@ -977,13 +1017,14 @@ def run_counter_adaptation_stress_test(
     if top_k <= 0:
         return {"tested": 0, "rows": []}
 
-    eligible: list[MetaOpponent] = []
+    eligible: list[tuple[MetaOpponent, dict[str, int]]] = []
     for opp in evaluator.meta_opponents:
         if opp.is_mirror:
             continue
-        if opp.cards or (opp.variant_decks and opp.variant_decks[0]):
-            eligible.append(opp)
-    eligible.sort(key=lambda o: float(o.weight), reverse=True)
+        resolved = _resolve_opponent_cards(opp, env, evaluator.catalog)
+        if resolved:
+            eligible.append((opp, resolved))
+    eligible.sort(key=lambda pair: float(pair[0].weight), reverse=True)
     targets = eligible[:top_k]
     if not targets:
         return {"tested": 0, "rows": []}
@@ -992,156 +1033,176 @@ def run_counter_adaptation_stress_test(
     use_amp = evaluator.use_amp
     rng = np.random.default_rng(rng_seed)
 
-    if champion_model is not None and champion_meta is not None:
-        champ_m, champ_meta = champion_model, champion_meta
-    else:
-        champ_m, champ_meta = evaluator.get_specialist(champion.leader)
+    champ_m: CompactScorerPyTorch | None = None
+    champ_meta: LoadedPackMeta | None = None
+    owns_champ = False
 
-    champ_as_opp = MetaOpponent(
-        id=champion.short_id(),
-        name=f"Champion ({champion.leader})",
-        leader=champion.leader,
-        weight=1.0,
-        cards=dict(champion.cards),
-        is_mirror=False,
-    )
+    try:
+        if champion_model is not None and champion_meta is not None:
+            champ_m, champ_meta = champion_model, champion_meta
+        else:
+            evaluator.offload_specialists_to_cpu()
+            champ_m, champ_meta = load_compact_pack(
+                evaluator.base_pack_path,
+                evaluator.adapter_path_for(champion.leader),
+                device=device,
+                env_card_rows=evaluator.env_card_rows,
+            )
+            owns_champ = True
+        champ_m.eval()
 
-    rows: list[dict[str, Any]] = []
-    for idx, opp in enumerate(targets):
-        opp_cards = (
-            dict(opp.cards)
-            if opp.cards
-            else dict(opp.variant_decks[0])  # type: ignore[index]
-        )
-        opp_deck = Deck(leader=opp.leader, cards=opp_cards)
-        opp_eval = MetaOpponent(
-            id=opp.id,
-            name=opp.name,
-            leader=opp.leader,
+        champ_as_opp = MetaOpponent(
+            id=champion.short_id(),
+            name=f"Champion ({champion.leader})",
+            leader=champion.leader,
             weight=1.0,
-            cards=opp_cards,
+            cards=dict(champion.cards),
             is_mirror=False,
         )
-        eval_prefix = f"{seed_prefix}-{idx}-eval"
-        before_res = evaluator.evaluate(
-            champion,
-            eval_seeds,
-            eval_prefix,
-            candidate_model=champ_m,
-            candidate_meta=champ_meta,
-            opponents=[opp_eval],
-        )
-        before_wr = float(before_res.weighted_wr)
 
-        adapt_cfg = PPOLoRAConfig(
-            iterations=max(0, int(adapt_iters)),
-            decisions_per_iter=max(1, int(decisions_per_iter)),
-            eval_seeds=max(1, int(eval_seeds)),
-            games_per_batch=min(evaluator.batch_size, max(1, min(256, int(decisions_per_iter)))),
-            minibatch=min(512, max(1, int(decisions_per_iter))),
-            microbatch=min(256, max(1, int(decisions_per_iter))),
-        )
-        opp_model: CompactScorerPyTorch | None = None
-        opp_meta: LoadedPackMeta | None = None
-        optimizer: torch.optim.Optimizer | None = None
-        samples: list[PPOTrajectorySample] = []
-
-        try:
-            init_ad = evaluator.adapter_path_for(opp.leader)
-            opp_model, opp_meta = build_trainable_pilot(
-                evaluator.base_pack_path,
-                init_ad,
-                evaluator.env_card_rows,
-                device=device,
-                rank=adapt_cfg.rank,
-                alpha=adapt_cfg.alpha,
+        rows: list[dict[str, Any]] = []
+        for idx, (opp, opp_cards) in enumerate(targets):
+            opp_deck = Deck(leader=opp.leader, cards=dict(opp_cards))
+            opp_eval = MetaOpponent(
+                id=opp.id,
+                name=opp.name,
+                leader=opp.leader,
+                weight=1.0,
+                cards=dict(opp_cards),
+                is_mirror=False,
             )
-            trainable = [p for p in opp_model.parameters() if p.requires_grad]
-            if trainable and adapt_cfg.iterations > 0:
-                optimizer = torch.optim.AdamW(trainable, lr=adapt_cfg.lr, weight_decay=0.0)
-                for it in range(adapt_cfg.iterations):
-                    samples, _ = _collect_rollout(
-                        env,
-                        evaluator,
-                        opp_model,
-                        opp_meta,
-                        None,
-                        [opp_deck],
-                        [champ_as_opp],
-                        target_decisions=adapt_cfg.decisions_per_iter,
-                        games_per_batch=adapt_cfg.games_per_batch,
-                        league_prob=0.0,
-                        gamma=adapt_cfg.gamma,
-                        lam=adapt_cfg.lam,
-                        rng=rng,
-                        seed_prefix=f"{seed_prefix}-{idx}-it{it}",
-                        opponent_greedy_prob=adapt_cfg.opponent_greedy_prob,
-                        opponent_temperature=adapt_cfg.opponent_temperature,
-                        fixed_opponent_model=(champ_m, champ_meta),
+            eval_prefix = f"{seed_prefix}-{idx}-eval"
+            before_res = evaluator.evaluate(
+                champion,
+                eval_seeds,
+                eval_prefix,
+                candidate_model=champ_m,
+                candidate_meta=champ_meta,
+                opponents=[opp_eval],
+            )
+            before_wr = float(before_res.weighted_wr)
+
+            adapt_cfg = PPOLoRAConfig(
+                iterations=max(0, int(adapt_iters)),
+                decisions_per_iter=max(1, int(decisions_per_iter)),
+                eval_seeds=max(1, int(eval_seeds)),
+                games_per_batch=min(
+                    evaluator.batch_size, max(1, min(256, int(decisions_per_iter)))
+                ),
+                minibatch=min(512, max(1, int(decisions_per_iter))),
+                microbatch=min(256, max(1, int(decisions_per_iter))),
+            )
+            opp_model: CompactScorerPyTorch | None = None
+            opp_meta: LoadedPackMeta | None = None
+            optimizer: torch.optim.Optimizer | None = None
+            samples: list[PPOTrajectorySample] = []
+
+            try:
+                evaluator.offload_specialists_to_cpu()
+                init_ad = evaluator.adapter_path_for(opp.leader)
+                opp_model, opp_meta = build_trainable_pilot(
+                    evaluator.base_pack_path,
+                    init_ad,
+                    evaluator.env_card_rows,
+                    device=device,
+                    rank=adapt_cfg.rank,
+                    alpha=adapt_cfg.alpha,
+                )
+                trainable = [p for p in opp_model.parameters() if p.requires_grad]
+                if trainable and adapt_cfg.iterations > 0:
+                    optimizer = torch.optim.AdamW(trainable, lr=adapt_cfg.lr, weight_decay=0.0)
+                    for it in range(adapt_cfg.iterations):
+                        samples, _ = _collect_rollout(
+                            env,
+                            evaluator,
+                            opp_model,
+                            opp_meta,
+                            None,
+                            [opp_deck],
+                            [champ_as_opp],
+                            target_decisions=adapt_cfg.decisions_per_iter,
+                            games_per_batch=adapt_cfg.games_per_batch,
+                            league_prob=0.0,
+                            gamma=adapt_cfg.gamma,
+                            lam=adapt_cfg.lam,
+                            rng=rng,
+                            seed_prefix=f"{seed_prefix}-{idx}-it{it}",
+                            opponent_greedy_prob=adapt_cfg.opponent_greedy_prob,
+                            opponent_temperature=adapt_cfg.opponent_temperature,
+                            fixed_opponent_model=(champ_m, champ_meta),
+                        )
+                        if samples:
+                            for _ in range(adapt_cfg.ppo_epochs):
+                                m = ppo_update_epoch(
+                                    opp_model,
+                                    opp_meta,
+                                    optimizer,
+                                    samples,
+                                    adapt_cfg,
+                                    device=device,
+                                    rng=rng,
+                                    use_amp=use_amp,
+                                )
+                                if (
+                                    adapt_cfg.target_kl > 0
+                                    and m["approx_kl"] > 1.5 * adapt_cfg.target_kl
+                                ):
+                                    break
+                        samples.clear()
+                    optimizer.zero_grad(set_to_none=True)
+                    del optimizer
+                    optimizer = None
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+
+                opp_key = opp.leader.upper()
+                had_prev = opp_key in evaluator._specialist_cache
+                prev_entry = evaluator._specialist_cache.get(opp_key)
+                evaluator._specialist_cache[opp_key] = (opp_model, opp_meta)
+                evaluator._specialist_cache.move_to_end(opp_key)
+                try:
+                    after_res = evaluator.evaluate(
+                        champion,
+                        eval_seeds,
+                        eval_prefix,
+                        candidate_model=champ_m,
+                        candidate_meta=champ_meta,
+                        opponents=[opp_eval],
                     )
-                    if samples:
-                        for _ in range(adapt_cfg.ppo_epochs):
-                            m = ppo_update_epoch(
-                                opp_model,
-                                opp_meta,
-                                optimizer,
-                                samples,
-                                adapt_cfg,
-                                device=device,
-                                rng=rng,
-                                use_amp=use_amp,
-                            )
-                            if adapt_cfg.target_kl > 0 and m["approx_kl"] > 1.5 * adapt_cfg.target_kl:
-                                break
-                    samples.clear()
-                optimizer.zero_grad(set_to_none=True)
-                del optimizer
-                optimizer = None
+                finally:
+                    if had_prev and prev_entry is not None:
+                        evaluator._specialist_cache[opp_key] = prev_entry
+                        evaluator._specialist_cache.move_to_end(opp_key)
+                    else:
+                        evaluator._specialist_cache.pop(opp_key, None)
+
+                after_wr = float(after_res.weighted_wr)
+                rows.append(
+                    {
+                        "opponent_id": opp.id,
+                        "opponent_name": opp.name,
+                        "leader": opp.leader,
+                        "before_wr": before_wr,
+                        "after_wr": after_wr,
+                        "delta_wr": after_wr - before_wr,
+                        "games": int(after_res.total_games),
+                    }
+                )
+            finally:
+                samples.clear()
+                del samples
+                if optimizer is not None:
+                    optimizer.zero_grad(set_to_none=True)
+                    del optimizer
+                del opp_model, opp_meta
+                gc.collect()
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
 
-            opp_key = opp.leader.upper()
-            had_prev = opp_key in evaluator._specialist_cache
-            prev_entry = evaluator._specialist_cache.get(opp_key)
-            evaluator._specialist_cache[opp_key] = (opp_model, opp_meta)
-            evaluator._specialist_cache.move_to_end(opp_key)
-            try:
-                after_res = evaluator.evaluate(
-                    champion,
-                    eval_seeds,
-                    eval_prefix,
-                    candidate_model=champ_m,
-                    candidate_meta=champ_meta,
-                    opponents=[opp_eval],
-                )
-            finally:
-                if had_prev and prev_entry is not None:
-                    evaluator._specialist_cache[opp_key] = prev_entry
-                    evaluator._specialist_cache.move_to_end(opp_key)
-                else:
-                    evaluator._specialist_cache.pop(opp_key, None)
-
-            after_wr = float(after_res.weighted_wr)
-            rows.append(
-                {
-                    "opponent_id": opp.id,
-                    "opponent_name": opp.name,
-                    "leader": opp.leader,
-                    "before_wr": before_wr,
-                    "after_wr": after_wr,
-                    "delta_wr": after_wr - before_wr,
-                    "games": int(after_res.total_games),
-                }
-            )
-        finally:
-            samples.clear()
-            del samples
-            if optimizer is not None:
-                optimizer.zero_grad(set_to_none=True)
-                del optimizer
-            del opp_model, opp_meta
+        return {"tested": len(rows), "rows": rows}
+    finally:
+        if owns_champ:
+            del champ_m, champ_meta
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-
-    return {"tested": len(rows), "rows": rows}

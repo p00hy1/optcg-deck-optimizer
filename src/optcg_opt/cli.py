@@ -19,6 +19,7 @@ from .config import (
     RunConfig,
     load_meta_opponents,
     load_preset,
+    resolve_active_model_release,
 )
 from .env import NativeRustEnv
 from .legality import CardCatalog, Deck, DeckValidator
@@ -80,6 +81,11 @@ def _add_shared_opt_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--preset", default="standard", choices=["quick", "standard", "deep"])
     subparser.add_argument("--work-dir", required=True, help="Output/checkpoint directory (Drive path in Colab)")
     subparser.add_argument("--artifacts-dir", required=True, help="Cached engine & model directory")
+    subparser.add_argument(
+        "--model-release",
+        default=None,
+        help="Optional model release tag (defaults to active release in manifest.json)",
+    )
     subparser.add_argument("--format", default="standard", choices=["standard", "extra"])
     subparser.add_argument(
         "--objective",
@@ -150,13 +156,14 @@ def cmd_validate_deck(args: argparse.Namespace) -> None:
 
 
 def cmd_parity_check(args: argparse.Namespace) -> None:
-    art = Path(args.artifacts_dir)
+    art = Path(args.artifacts_dir).resolve()
     cat = CardCatalog.from_json(art / "legality-catalog.json")
     deck = cat.default_community_deck(args.leader.upper())
     if deck is None:
         raise SystemExit(f"No community list found for leader {args.leader}")
-    pack_path = art / "models" / "model-v74-ppo" / "scorer-model.json"
-    ad_candidate = art / "models" / "model-v74-ppo" / f"scorer-adapter-{args.leader.lower()}.json"
+    model_release = resolve_active_model_release(art, args.model_release)
+    pack_path = art / "models" / model_release / "scorer-model.json"
+    ad_candidate = art / "models" / model_release / f"scorer-adapter-{args.leader.lower()}.json"
     adapter_path = ad_candidate if ad_candidate.is_file() else None
     dev = resolve_device(args.device)
 
@@ -221,11 +228,13 @@ def cmd_run(args: argparse.Namespace) -> None:
     meta_path = _resolve_meta_path(args.meta_config, args.format)
     meta_opps = load_meta_opponents(meta_path)
     constraints = _build_constraints(args)
+    artifacts_dir = Path(args.artifacts_dir).resolve()
+    model_release = resolve_active_model_release(artifacts_dir, args.model_release)
     cfg = RunConfig(
         leader=args.leader.strip().upper(),
         preset=preset,
         work_dir=Path(args.work_dir).resolve(),
-        artifacts_dir=Path(args.artifacts_dir).resolve(),
+        artifacts_dir=artifacts_dir,
         meta_opponents=meta_opps,
         include_mirror=not args.no_mirror,
         mirror_weight=args.mirror_weight,
@@ -234,6 +243,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         batch_size=args.batch_size,
         device=args.device,
         constraints=constraints,
+        model_release=model_release,
         format_name=args.format,
         objective=args.objective,
         minimax_alpha=args.minimax_alpha,
@@ -259,15 +269,18 @@ def cmd_run_multi(args: argparse.Namespace) -> None:
     meta_path = _resolve_meta_path(args.meta_config, args.format)
     meta_opps = load_meta_opponents(meta_path)
     constraints = _build_constraints(args)
+    artifacts_dir = Path(args.artifacts_dir).resolve()
+    model_release = resolve_active_model_release(artifacts_dir, args.model_release)
     cfg = MultiLeaderConfig(
         leaders=leaders,
         preset=preset,
         work_dir=Path(args.work_dir).resolve(),
-        artifacts_dir=Path(args.artifacts_dir).resolve(),
+        artifacts_dir=artifacts_dir,
         meta_opponents=meta_opps,
         dynamic_meta_rounds=max(1, int(args.dynamic_meta_rounds)),
         include_mirror=not args.no_mirror,
         mirror_weight=args.mirror_weight,
+        model_release=model_release,
         format_name=args.format,
         objective=args.objective,
         minimax_alpha=args.minimax_alpha,
@@ -326,7 +339,7 @@ def cmd_ui(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="optcg-opt", description="OPCG AI Decklist Optimizer")
+    parser = argparse.ArgumentParser(prog="optcg-opt", description="OPTCG AI Decklist Optimizer")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_setup = sub.add_parser("setup", help="Build/cache patched Rust engine and model-v74-ppo")
@@ -345,6 +358,11 @@ def main(argv: list[str] | None = None) -> None:
 
     p_par = sub.add_parser("parity-check", help="Verify PyTorch vs Rust greedy action parity")
     p_par.add_argument("--artifacts-dir", required=True)
+    p_par.add_argument(
+        "--model-release",
+        default=None,
+        help="Optional model release tag (defaults to active release in manifest.json)",
+    )
     p_par.add_argument("--leader", default="OP18-060")
     p_par.add_argument("--games", type=int, default=2)
     p_par.add_argument("--device", default="cpu")

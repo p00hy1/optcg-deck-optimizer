@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,42 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PRESETS_PATH = REPO_ROOT / "configs" / "presets.yaml"
 DEFAULT_META_PATH = REPO_ROOT / "configs" / "meta_standard.yaml"
+_SAFE_MODEL_RELEASE_RE = re.compile(r"^model-v\d+-ppo$")
+
+
+def resolve_active_model_release(artifacts_dir: Path, requested: str | None = None) -> str:
+    """Resolve active model release tag, preferring manifest.json when unset or default."""
+    art = Path(artifacts_dir)
+    req = requested.strip() if isinstance(requested, str) and requested.strip() else None
+    if req is not None and req != "model-v74-ppo":
+        return req
+
+    manifest_rel: str | None = None
+    manifest_path = art / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = None
+        if isinstance(raw, dict):
+            rel = raw.get("modelRelease")
+            if isinstance(rel, str):
+                rel_stripped = rel.strip()
+                if _SAFE_MODEL_RELEASE_RE.fullmatch(rel_stripped):
+                    manifest_rel = rel_stripped
+                    if (art / "models" / rel_stripped / "scorer-model.json").is_file():
+                        return rel_stripped
+
+    if req is not None and (art / "models" / req / "scorer-model.json").is_file():
+        return req
+
+    if (
+        manifest_rel is not None
+        and not (art / "models" / "model-v74-ppo" / "scorer-model.json").is_file()
+    ):
+        return manifest_rel
+
+    return "model-v74-ppo"
 
 
 @dataclass
@@ -296,7 +333,7 @@ def build_effective_meta(
 ) -> list[MetaOpponent]:
     """Combine weighted Meta opponents with optional Mirror Match opponent."""
     opps = [o for o in base_opponents if not o.is_mirror and o.weight > 0]
-    non_self = [o for o in opps if o.leader.upper() != leader_id.upper()]
+    non_self = [o for o in opps if o.leader.upper() != leader_id.upper() or o.cards is not None]
     if non_self:
         opps = non_self
     if include_mirror and mirror_cards and mirror_weight > 0:

@@ -50,18 +50,44 @@ def _mutate_for_mode(
     return mutate_deck(deck, validator, rng, pool, card_weights)
 
 
-def _min_matchup_wr(res: EvalResult) -> tuple[float | None, str | None]:
-    played = [(m.win_rate, m.opponent_id) for m in res.per_matchup if m.games > 0]
+def _min_matchup_wr(
+    res: EvalResult, *, exclude_mirrors: bool = False
+) -> tuple[float | None, str | None]:
+    if exclude_mirrors:
+        non_mirror = [
+            (m.win_rate, m.opponent_id)
+            for m in res.per_matchup
+            if m.games > 0 and not m.is_mirror
+        ]
+        played = non_mirror or [
+            (m.win_rate, m.opponent_id) for m in res.per_matchup if m.games > 0
+        ]
+    else:
+        played = [(m.win_rate, m.opponent_id) for m in res.per_matchup if m.games > 0]
     if not played:
         return None, None
     wr, opp_id = min(played, key=lambda pair: (pair[0], pair[1]))
     return float(wr), opp_id
 
 
+def sanitize_json_value(obj: Any) -> Any:
+    """Recursively convert NaN/Infinity floats to None for strict RFC-8259 JSON."""
+    if isinstance(obj, float):
+        return None if (math.isnan(obj) or math.isinf(obj)) else obj
+    if isinstance(obj, dict):
+        return {k: sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_json_value(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(sanitize_json_value(v) for v in obj)
+    return obj
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    clean = sanitize_json_value(payload)
+    tmp.write_text(json.dumps(clean, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -112,7 +138,15 @@ def _inject_card_for_screening(
             counts.pop(card.card_number, None)
         else:
             counts[card.card_number] = drop_to
-        return validator.repair(anchor.leader, counts, rng, pool=pool)
+        fill_pool = [c for c in pool if c.card_number != card.card_number]
+        try:
+            probe = validator.repair(anchor.leader, counts, rng, pool=fill_pool)
+        except RuntimeError:
+            try:
+                probe = validator.repair(anchor.leader, counts, rng, pool=pool)
+            except RuntimeError:
+                return None
+        return None if probe.fingerprint() == anchor.fingerprint() else probe
 
     partners = validator.banned_partner_map().get(card.card_number, set())
     if anchor.leader in partners or any(p in locked for p in partners):
@@ -134,7 +168,11 @@ def _inject_card_for_screening(
             reducible.pop(0)
         if counts[pick] <= 0:
             del counts[pick]
-    return validator.repair(anchor.leader, counts, rng, pool=pool)
+    try:
+        probe = validator.repair(anchor.leader, counts, rng, pool=pool)
+    except RuntimeError:
+        return None
+    return None if probe.fingerprint() == anchor.fingerprint() else probe
 
 
 def screen_full_pool(
@@ -532,21 +570,24 @@ def run_ga_search(
                         cvar_k=cvar_k,
                         consistency_penalty=consistency_penalty,
                     ),
-                    -item[1].weighted_se,
+                    -max(
+                        item[1].weighted_se,
+                        0.5 / math.sqrt(max(item[1].total_games, 1)),
+                    ),
                 ),
                 reverse=True,
             )
             last_results = ranked
             if s_idx < len(stages) - 1:
                 keep_cap = max(elites, (len(ranked) + 1) // 2)
+                top_res = ranked[0][1]
                 top_score = compute_objective_score(
-                    ranked[0][1],
+                    top_res,
                     objective=obj,
                     minimax_alpha=minimax_alpha,
                     cvar_k=cvar_k,
                     consistency_penalty=consistency_penalty,
                 )
-                top_se = ranked[0][1].weighted_se
                 kept_decks = [d for d, _ in ranked[:elites]]
                 for d, res in ranked[elites:keep_cap]:
                     cand_score = compute_objective_score(
@@ -556,12 +597,21 @@ def run_ga_search(
                         cvar_k=cvar_k,
                         consistency_penalty=consistency_penalty,
                     )
-                    if (
-                        top_se > 0
-                        and res.weighted_se > 0
-                        and (top_score - cand_score) > 2.5 * math.hypot(top_se, res.weighted_se)
-                    ):
-                        continue
+                    diff = paired_difference(top_res.per_game_outcomes, res.per_game_outcomes)
+                    if diff.n_pairs >= 4 and diff.se > 0.0:
+                        if diff.delta > 2.5 * diff.se:
+                            continue
+                    else:
+                        top_se = max(
+                            top_res.weighted_se,
+                            0.5 / math.sqrt(max(top_res.total_games, 1)),
+                        )
+                        res_se = max(
+                            res.weighted_se,
+                            0.5 / math.sqrt(max(res.total_games, 1)),
+                        )
+                        if (top_score - cand_score) > 2.5 * math.hypot(top_se, res_se):
+                            continue
                     kept_decks.append(d)
                 survivors = kept_decks
 
@@ -573,7 +623,7 @@ def run_ga_search(
             cvar_k=cvar_k,
             consistency_penalty=consistency_penalty,
         )
-        gen_min_wr, _ = _min_matchup_wr(gen_best_res)
+        gen_min_wr, _ = _min_matchup_wr(gen_best_res, exclude_mirrors=(obj == "robust_core"))
         mean_wr = sum(r.weighted_wr for _, r in last_results) / max(1, len(last_results))
         uniq_cards = len({cid for d in population for cid in d.cards})
         avg_copies: dict[str, float] = {}
@@ -675,9 +725,14 @@ def run_ga_search(
                 seen.add(fp)
                 next_pop.append(child)
         while len(next_pop) < population_size:
-            next_pop.append(
-                _mutate_for_mode(elite_decks[0], validator, rng, pool, weights, mode)
-            )
+            if elite_decks:
+                next_pop.append(
+                    _mutate_for_mode(elite_decks[0], validator, rng, pool, weights, mode)
+                )
+            else:
+                next_pop.append(
+                    validator.sample_random_deck(leader_id, rng, pool=pool, card_weights=weights)
+                )
         population = next_pop
 
         state = {
@@ -799,6 +854,26 @@ def run_coordinate_polish(
     bench = _build_polish_bench(current, ranked_pool, validator, legal_pool)
     log: list[dict[str, Any]] = []
 
+    min_c = validator.constraints.min_copies_per_card or 1
+    max_uniq = validator.constraints.max_unique_cards
+    exclude_mirrors = obj == "robust_core"
+
+    def _eff_min(cn: str) -> int:
+        info = validator.catalog.get_card(cn)
+        return min(min_c, info.copy_limit) if info is not None else min_c
+
+    def _validate_candidate(
+        counts: dict[str, int], seen_fp: set[str]
+    ) -> Deck | None:
+        if sum(counts.values()) != 50:
+            return None
+        cand = Deck(leader=current.leader, cards=counts)
+        fp = cand.fingerprint()
+        if fp in seen_fp or validator.validate(cand):
+            return None
+        seen_fp.add(fp)
+        return cand
+
     for step in range(max_steps):
         reducible = [cid for cid, q in current.cards.items() if q > locked.get(cid, 0)]
         if not reducible:
@@ -810,25 +885,140 @@ def run_coordinate_polish(
             and current.cards.get(cid, 0) < info.copy_limit
             and current.leader not in partners.get(cid, set())
         ]
-        # Build unique legal +1/-1 swap neighbors
-        neighbors: list[tuple[str, str, Deck]] = []
+        # Build unique legal neighbors: single-copy +1/-1 plus block swaps when constrained
         seen_fp: set[str] = {current.fingerprint()}
+        need_block_swaps = min_c >= 2 or (
+            max_uniq is not None and len(current.cards) >= max_uniq
+        )
+
+        block_candidates: list[tuple[str, str, dict[str, int]]] = []
+        if need_block_swaps:
+            k = max(2, min_c)
+            bench_k = [
+                cid
+                for cid in bench
+                if current.cards.get(cid, 0) == 0
+                and (info := validator.catalog.get_card(cid)) is not None
+                and info.copy_limit >= k
+                and current.leader not in partners.get(cid, set())
+            ]
+            # 1) Drop k of an unlocked card + add k of a 0-copy bench card
+            for drop_id in reducible:
+                qty = current.cards[drop_id]
+                rem_after = qty - k
+                if rem_after < locked.get(drop_id, 0):
+                    continue
+                if drop_id not in locked and rem_after != 0 and rem_after < _eff_min(drop_id):
+                    continue
+                for add_id in bench_k:
+                    if add_id == drop_id:
+                        continue
+                    counts = dict(current.cards)
+                    if rem_after <= 0:
+                        del counts[drop_id]
+                    else:
+                        counts[drop_id] = rem_after
+                    counts[add_id] = counts.get(add_id, 0) + k
+                    block_candidates.append((drop_id, add_id, counts))
+
+            # 2) Drop an entire min_c-copy unlocked card + add min_c to an in-deck card
+            if min_c >= 2:
+                for drop_id in reducible:
+                    if current.cards[drop_id] != min_c or locked.get(drop_id, 0) > 0:
+                        continue
+                    for add_id, cur_add in current.cards.items():
+                        if add_id == drop_id:
+                            continue
+                        info = validator.catalog.get_card(add_id)
+                        if info is None or info.copy_limit - cur_add < min_c:
+                            continue
+                        if current.leader in partners.get(add_id, set()):
+                            continue
+                        counts = dict(current.cards)
+                        del counts[drop_id]
+                        counts[add_id] = cur_add + min_c
+                        block_candidates.append((drop_id, add_id, counts))
+
+            # 3) For min_c == 2: -1 from two distinct cards + +2 of a 0-copy bench card
+            if min_c == 2 and bench_k:
+                drop_minus_one = [
+                    cid
+                    for cid in reducible
+                    if (
+                        cid in locked
+                        and current.cards[cid] - 1 >= locked[cid]
+                    )
+                    or (
+                        cid not in locked
+                        and current.cards[cid] - 1 >= _eff_min(cid)
+                    )
+                ]
+                drop_pairs = [
+                    (drop_minus_one[i], drop_minus_one[j])
+                    for i in range(len(drop_minus_one))
+                    for j in range(i + 1, len(drop_minus_one))
+                ]
+                rng.shuffle(drop_pairs)
+                bench_shuffled = list(bench_k)
+                rng.shuffle(bench_shuffled)
+                pair_cap = max(max_neighbors_per_step * 2, 40)
+                added_triples = 0
+                for d1, d2 in drop_pairs:
+                    if added_triples >= pair_cap:
+                        break
+                    for add_id in bench_shuffled:
+                        counts = dict(current.cards)
+                        counts[d1] -= 1
+                        if counts[d1] <= 0:
+                            del counts[d1]
+                        counts[d2] -= 1
+                        if counts[d2] <= 0:
+                            del counts[d2]
+                        counts[add_id] = counts.get(add_id, 0) + 2
+                        block_candidates.append((f"{d1}+{d2}", add_id, counts))
+                        added_triples += 1
+                        if added_triples >= pair_cap:
+                            break
+            rng.shuffle(block_candidates)
+
         pairs = [(d, a) for d in reducible for a in add_targets if d != a]
         rng.shuffle(pairs)
+
+        block_neighbors: list[tuple[str, str, Deck]] = []
+        single_neighbors: list[tuple[str, str, Deck]] = []
+        block_reserve = (
+            max_neighbors_per_step // 2 if (block_candidates and pairs) else max_neighbors_per_step
+        )
+        leftover_blocks: list[tuple[str, str, dict[str, int]]] = []
+        for idx, (drop_id, add_id, counts) in enumerate(block_candidates):
+            if len(block_neighbors) >= block_reserve:
+                leftover_blocks = block_candidates[idx:]
+                break
+            cand = _validate_candidate(counts, seen_fp)
+            if cand is not None:
+                block_neighbors.append((drop_id, add_id, cand))
+
+        single_cap = max_neighbors_per_step - len(block_neighbors)
         for drop_id, add_id in pairs:
-            if len(neighbors) >= max_neighbors_per_step:
+            if len(single_neighbors) >= single_cap:
                 break
             counts = dict(current.cards)
             counts[drop_id] -= 1
             if counts[drop_id] <= 0:
                 del counts[drop_id]
             counts[add_id] = counts.get(add_id, 0) + 1
-            cand = Deck(leader=current.leader, cards=counts)
-            fp = cand.fingerprint()
-            if fp in seen_fp or validator.validate(cand):
-                continue
-            seen_fp.add(fp)
-            neighbors.append((drop_id, add_id, cand))
+            cand = _validate_candidate(counts, seen_fp)
+            if cand is not None:
+                single_neighbors.append((drop_id, add_id, cand))
+
+        neighbors: list[tuple[str, str, Deck]] = block_neighbors + single_neighbors
+        if len(neighbors) < max_neighbors_per_step and leftover_blocks:
+            for drop_id, add_id, counts in leftover_blocks:
+                if len(neighbors) >= max_neighbors_per_step:
+                    break
+                cand = _validate_candidate(counts, seen_fp)
+                if cand is not None:
+                    neighbors.append((drop_id, add_id, cand))
 
         if not neighbors:
             break
@@ -849,10 +1039,12 @@ def run_coordinate_polish(
             cvar_k=cvar_k,
             consistency_penalty=consistency_penalty,
         )
-        base_min_wr, base_worst_opp = _min_matchup_wr(base_res)
+        base_min_wr, base_worst_opp = _min_matchup_wr(
+            base_res, exclude_mirrors=exclude_mirrors
+        )
 
         best_move: tuple[
-            str, str, Deck, EvalResult, float, float, float, float, float | None, float
+            str, str, Deck, EvalResult, float, float, float, int, float, float | None, float, int
         ] | None = None
         for (drop_id, add_id, cand), res in zip(neighbors, results[1:]):
             diff = paired_difference(res.per_game_outcomes, base_res.per_game_outcomes)
@@ -863,7 +1055,7 @@ def run_coordinate_polish(
                 cvar_k=cvar_k,
                 consistency_penalty=consistency_penalty,
             )
-            cand_min_wr, _ = _min_matchup_wr(res)
+            cand_min_wr, _ = _min_matchup_wr(res, exclude_mirrors=exclude_mirrors)
             if base_worst_opp is not None:
                 opp_prefix = f"{base_worst_opp}|"
                 base_worst_out = {
@@ -876,9 +1068,12 @@ def run_coordinate_polish(
                     for k, v in res.per_game_outcomes.items()
                     if k.startswith(opp_prefix)
                 }
-                min_pair_z = paired_difference(cand_worst_out, base_worst_out).z_score
+                worst_diff = paired_difference(cand_worst_out, base_worst_out)
+                min_pair_z = worst_diff.z_score
+                min_pair_n = worst_diff.n_pairs
             else:
                 min_pair_z = 0.0
+                min_pair_n = 0
 
             rank_key = (
                 (diff.delta, cand_obj - base_obj)
@@ -894,15 +1089,17 @@ def run_coordinate_polish(
                     diff.delta,
                     diff.se,
                     diff.z_score,
+                    diff.n_pairs,
                     cand_obj,
                     cand_min_wr,
                     min_pair_z,
+                    min_pair_n,
                 )
             else:
                 prev_key = (
-                    (best_move[4], best_move[7] - base_obj)
+                    (best_move[4], best_move[8] - base_obj)
                     if obj == "weighted"
-                    else (best_move[7] - base_obj, best_move[4])
+                    else (best_move[8] - base_obj, best_move[4])
                 )
                 if rank_key > prev_key:
                     best_move = (
@@ -913,9 +1110,11 @@ def run_coordinate_polish(
                         diff.delta,
                         diff.se,
                         diff.z_score,
+                        diff.n_pairs,
                         cand_obj,
                         cand_min_wr,
                         min_pair_z,
+                        min_pair_n,
                     )
 
         assert best_move is not None
@@ -927,13 +1126,16 @@ def run_coordinate_polish(
             delta,
             se,
             z_score,
+            n_pairs,
             cand_obj,
             cand_min_wr,
             min_pair_z,
+            min_pair_n,
         ) = best_move
         if obj == "weighted":
-            accepted = delta > 0.0 and z_score >= z_threshold
+            accepted = n_pairs >= 2 and delta > 0.0 and z_score >= z_threshold
         else:
+            eff_z = min(z_threshold, 1.5)
             obj_improved = cand_obj > base_obj + 1e-12
             min_wr_improved = (
                 cand_min_wr is not None
@@ -941,8 +1143,8 @@ def run_coordinate_polish(
                 and cand_min_wr > base_min_wr + 1e-12
             )
             accepted = obj_improved and (
-                (delta >= 0.0 and z_score >= 1.5)
-                or (min_wr_improved and min_pair_z >= 1.5)
+                (n_pairs >= 2 and delta >= 0.0 and z_score >= eff_z)
+                or (min_pair_n >= 2 and min_wr_improved and min_pair_z >= eff_z)
             )
         entry = {
             "step": step,
@@ -951,6 +1153,7 @@ def run_coordinate_polish(
             "delta_wr": delta,
             "se": se,
             "z_score": z_score,
+            "n_pairs": n_pairs,
             "accepted": accepted,
             "base_wr": base_res.weighted_wr,
             "objective": obj,

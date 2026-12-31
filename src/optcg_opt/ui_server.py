@@ -8,6 +8,7 @@ and locally via `optcg-opt ui`. Uses only the Python standard library.
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import os
 import re
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,11 +33,13 @@ from .config import (
     DEFAULT_META_PATH,
     DEFAULT_PRESETS_PATH,
     ConstraintsConfig,
+    resolve_active_model_release,
 )
 from .legality import CardCatalog, Deck, DeckValidator
 from .live_progress import compute_deck_diff, parse_replay_timeline
 from .opponent_pool import select_leader_variants
-from .upstream_sync import check_upstream_status, safe_sync_upstream
+from .search import sanitize_json_value
+from .upstream_sync import check_upstream_status, safe_sync_upstream, validate_sync_targets
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UI_ASSETS_DIR = Path(__file__).resolve().parent / "ui_assets"
@@ -48,12 +52,46 @@ _ALLOWED_ASSETS = {
 _SAFE_RUN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}\.jsonl$")
 _SAFE_LEADER_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{1,20}$")
+_SAFE_DEVICE_RE = re.compile(r"^(auto|cpu|cuda(:\d+)?)$")
+_SAFE_CARD_ID_RE = re.compile(r"^[A-Z0-9]+-[A-Z0-9]+$")
+_SAFE_SET_CODE_RE = re.compile(r"^[A-Z0-9]{1,10}$")
+_CYCLE_FILE_RE = re.compile(r"_c(\d+)\.json$")
 
 _ACTIVE_COLAB_SERVER: ThreadingHTTPServer | None = None
 
 
+class _PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body exceeds the configured byte limit."""
+
+
+class _UnsupportedMediaTypeError(ValueError):
+    """Raised when a non-empty POST request does not declare JSON Content-Type."""
+
+
 def _is_safe_run_name(name: str) -> bool:
-    return bool(_SAFE_RUN_NAME_RE.match(name)) and ".." not in name
+    return bool(_SAFE_RUN_NAME_RE.fullmatch(name)) and ".." not in name
+
+
+def _cycle_num(path: Path) -> int:
+    m = _CYCLE_FILE_RE.search(path.name)
+    return int(m.group(1)) if m else -1
+
+
+def _finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise TypeError(f"Invalid float for {name}: boolean not allowed.")
+    parsed = float(val)
+    if not math.isfinite(parsed):
+        raise ValueError(f"Non-finite float for {name}: {val!r}")
+    return parsed
+
+
+def _strict_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise TypeError(f"Invalid integer for {name}: boolean not allowed.")
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError(f"Non-finite number for {name}: {val!r}")
+    return int(val)
 
 
 def _safe_child_path(base_dir: Path, *parts: str) -> Path | None:
@@ -73,7 +111,7 @@ def _load_json_safe(path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
 
@@ -90,58 +128,92 @@ def _format_csv_arg(values: list[str] | str) -> str:
     return ",".join(sorted({str(v).strip().upper() for v in values if str(v).strip()}))
 
 
-def _parse_constraints_payload(raw: dict[str, Any] | None) -> ConstraintsConfig:
-    raw = raw or {}
-    locked_raw = raw.get("locked_cards") or {}
+def _validate_card_id(raw: Any, label: str) -> str:
+    cid = str(raw).strip().upper()
+    if not _SAFE_CARD_ID_RE.fullmatch(cid):
+        raise ValueError(f"Invalid {label} card ID: {raw!r}")
+    return cid
+
+
+def _validate_set_code(raw: Any) -> str:
+    code = str(raw).strip().upper()
+    if not _SAFE_SET_CODE_RE.fullmatch(code):
+        raise ValueError(f"Invalid set code: {raw!r}")
+    return code
+
+
+def _parse_constraints_payload(raw: Any) -> ConstraintsConfig:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise TypeError("constraints must be an object.")
+    locked_raw = raw.get("locked_cards")
     locked: dict[str, int] = {}
-    if isinstance(locked_raw, dict):
+    if locked_raw is None:
+        pass
+    elif isinstance(locked_raw, dict):
         for k, v in locked_raw.items():
-            try:
-                qty = int(v)
-            except (TypeError, ValueError):
-                continue
+            cid = _validate_card_id(k, "locked_cards")
+            qty = _strict_int(v, f"locked_cards[{cid}]")
+            if qty < 0:
+                raise ValueError(f"Negative locked quantity for {cid}: {qty}")
             if qty > 0:
-                locked[str(k).strip().upper()] = qty
+                locked[cid] = qty
     elif isinstance(locked_raw, str):
         for part in locked_raw.split(","):
             item = part.strip()
             if not item:
                 continue
             if ":" in item:
-                cid, qs = item.split(":", 1)
-                locked[cid.strip().upper()] = int(qs.strip())
+                raw_cid, qs = item.split(":", 1)
+                cid = _validate_card_id(raw_cid, "locked_cards")
+                qty = _strict_int(qs.strip(), f"locked_cards[{cid}]")
+                if qty < 0:
+                    raise ValueError(f"Negative locked quantity for {cid}: {qty}")
+                if qty > 0:
+                    locked[cid] = qty
             else:
-                locked[item.upper()] = 1
+                locked[_validate_card_id(item, "locked_cards")] = 1
+    else:
+        raise TypeError("locked_cards must be an object or comma-separated string.")
 
-    banned_raw = raw.get("banned_cards") or []
-    banned = (
-        [p.strip().upper() for p in banned_raw.split(",") if p.strip()]
-        if isinstance(banned_raw, str)
-        else [str(p).strip().upper() for p in banned_raw if str(p).strip()]
-    )
+    banned_raw = raw.get("banned_cards")
+    if banned_raw is None:
+        banned: list[str] = []
+    elif isinstance(banned_raw, str):
+        banned = [_validate_card_id(p, "banned_cards") for p in banned_raw.split(",") if p.strip()]
+    elif isinstance(banned_raw, list):
+        banned = [_validate_card_id(p, "banned_cards") for p in banned_raw if str(p).strip()]
+    else:
+        raise TypeError("banned_cards must be a list or comma-separated string.")
 
-    allowed_raw = raw.get("allowed_sets") or []
-    allowed = (
-        [p.strip().upper() for p in allowed_raw.split(",") if p.strip()]
-        if isinstance(allowed_raw, str)
-        else [str(p).strip().upper() for p in allowed_raw if str(p).strip()]
-    )
+    allowed_raw = raw.get("allowed_sets")
+    if allowed_raw is None:
+        allowed: list[str] = []
+    elif isinstance(allowed_raw, str):
+        allowed = [_validate_set_code(p) for p in allowed_raw.split(",") if p.strip()]
+    elif isinstance(allowed_raw, list):
+        allowed = [_validate_set_code(p) for p in allowed_raw if str(p).strip()]
+    else:
+        raise TypeError("allowed_sets must be a list or comma-separated string.")
 
-    def _opt_pos_int(val: Any) -> int | None:
+    def _opt_pos_int(val: Any, name: str) -> int | None:
         if val in (None, "", 0, "0"):
             return None
-        parsed = int(val)
+        parsed = _strict_int(val, name)
+        if parsed < 0:
+            raise ValueError(f"Negative value for {name}: {parsed}")
         return parsed if parsed > 0 else None
 
     return ConstraintsConfig(
         locked_cards=locked,
         banned_cards=banned,
         allowed_sets=allowed,
-        max_set_number=_opt_pos_int(raw.get("max_set_number")),
-        min_2k_counters=_opt_pos_int(raw.get("min_2k_counters")),
-        max_non_counters=_opt_pos_int(raw.get("max_non_counters")),
-        max_unique_cards=_opt_pos_int(raw.get("max_unique_cards")),
-        min_copies_per_card=_opt_pos_int(raw.get("min_copies_per_card")),
+        max_set_number=_opt_pos_int(raw.get("max_set_number"), "max_set_number"),
+        min_2k_counters=_opt_pos_int(raw.get("min_2k_counters"), "min_2k_counters"),
+        max_non_counters=_opt_pos_int(raw.get("max_non_counters"), "max_non_counters"),
+        max_unique_cards=_opt_pos_int(raw.get("max_unique_cards"), "max_unique_cards"),
+        min_copies_per_card=_opt_pos_int(raw.get("min_copies_per_card"), "min_copies_per_card"),
     ).normalized()
 
 
@@ -168,7 +240,9 @@ class RunManager:
             "error": None,
         }
 
-    def _build_command(self, payload: dict[str, Any], work_dir: Path) -> tuple[list[str], str]:
+    def _build_command(
+        self, payload: dict[str, Any], work_dir: Path, *, write_meta: bool = True
+    ) -> tuple[list[str], str]:
         mode = str(payload.get("mode") or "single").strip().lower()
         if mode not in ("single", "multi"):
             raise ValueError(f"Unsupported mode: {mode}")
@@ -189,34 +263,146 @@ class RunManager:
         if search_mode not in ("hybrid_bandit", "classic"):
             raise ValueError(f"Unsupported search_mode: {search_mode}")
 
-        minimax_alpha = max(0.0, min(1.0, float(payload.get("minimax_alpha", 0.25))))
-        cvar_k = max(1, int(payload.get("cvar_k", 3)))
-        consistency_penalty = max(0.0, float(payload.get("consistency_penalty", 0.015)))
-        mirror_weight = max(0.0, min(0.5, float(payload.get("mirror_weight", 0.12))))
+        device = str(payload.get("device") or "auto").strip().lower()
+        if not _SAFE_DEVICE_RE.fullmatch(device):
+            raise ValueError(f"Invalid device: {device!r}")
+
+        minimax_alpha = max(0.0, min(1.0, _finite_float(payload.get("minimax_alpha", 0.25), "minimax_alpha")))
+        cvar_k = max(1, _strict_int(payload.get("cvar_k", 3), "cvar_k"))
+        consistency_penalty = max(0.0, _finite_float(payload.get("consistency_penalty", 0.015), "consistency_penalty"))
+        mirror_weight = max(0.0, min(0.5, _finite_float(payload.get("mirror_weight", 0.12), "mirror_weight")))
         include_mirror = bool(payload.get("include_mirror", True))
-        seed = int(payload.get("seed", 42))
-        batch_size = max(8, int(payload.get("batch_size", 512)))
-        dynamic_meta_rounds = max(1, int(payload.get("dynamic_meta_rounds", 1)))
-        counter_adapt_top_k = max(0, int(payload.get("counter_adapt_top_k") or 0))
+        seed = _strict_int(payload.get("seed", 42), "seed")
+        batch_size = max(8, _strict_int(payload.get("batch_size", 512), "batch_size"))
+        dynamic_meta_rounds = max(1, _strict_int(payload.get("dynamic_meta_rounds", 1), "dynamic_meta_rounds"))
+        counter_adapt_top_k = max(0, _strict_int(payload.get("counter_adapt_top_k") or 0, "counter_adapt_top_k"))
         resume_from_run = str(payload.get("resume_from_run") or "").strip()
+
+        leader = ""
+        leaders: list[str] = []
+        if mode == "multi":
+            raw_leaders = payload.get("leaders")
+            if raw_leaders is None:
+                leaders = []
+            elif isinstance(raw_leaders, str):
+                leaders = [p.strip().upper() for p in raw_leaders.split(",") if p.strip()]
+            elif isinstance(raw_leaders, list):
+                leaders = [str(p).strip().upper() for p in raw_leaders if str(p).strip()]
+            else:
+                raise TypeError("leaders must be a list or comma-separated string.")
+            if not leaders:
+                raise ValueError("Multi mode requires at least one leader ID.")
+            for lid in leaders:
+                if not _SAFE_LEADER_RE.fullmatch(lid):
+                    raise ValueError(f"Invalid leader ID: {lid!r}")
+        else:
+            leader = str(payload.get("leader") or "").strip().upper()
+            if not leader:
+                raise ValueError("Single mode requires a leader ID.")
+            if not _SAFE_LEADER_RE.fullmatch(leader):
+                raise ValueError(f"Invalid leader ID: {leader!r}")
 
         resume_path: Path | None = None
         if resume_from_run:
+            if mode == "multi":
+                raise ValueError("resume_from_run is not supported in multi mode.")
             if not _is_safe_run_name(resume_from_run):
                 raise ValueError("Invalid resume_from_run name.")
             resume_path = _safe_child_path(self.runs_dir, resume_from_run)
             if resume_path is None or not resume_path.is_dir():
                 raise ValueError(f"resume_from_run directory not found: {resume_from_run}")
+            if resume_path.resolve() == work_dir.resolve():
+                raise ValueError("resume_from_run cannot point to the same work_dir as run_name.")
+            prior_leader: str | None = None
+            for rel in (
+                ("run_config.json",),
+                ("reports", "summary.json"),
+                ("checkpoints", "pipeline_state.json"),
+            ):
+                meta_path_cand = _safe_child_path(resume_path, *rel)
+                if meta_path_cand is None:
+                    continue
+                meta_data = _load_json_safe(meta_path_cand)
+                if isinstance(meta_data, dict) and meta_data.get("leader"):
+                    prior_leader = str(meta_data["leader"]).strip().upper()
+                    break
+            if prior_leader is not None and prior_leader != leader:
+                raise ValueError(
+                    f"resume_from_run leader mismatch: prior run is {prior_leader}, requested {leader}."
+                )
+
+        # Validate custom meta opponents before creating work_dir or writing YAML
+        custom_opps = payload.get("custom_meta_opponents")
+        cleaned_opps: list[dict[str, Any]] = []
+        if custom_opps is not None and not isinstance(custom_opps, list):
+            raise TypeError("custom_meta_opponents must be a list.")
+        if isinstance(custom_opps, list) and custom_opps:
+            for item in custom_opps:
+                if not isinstance(item, dict):
+                    raise TypeError("Each custom_meta_opponents entry must be an object.")
+                opp_id = str(item.get("id") or "").strip()
+                opp_leader = str(item.get("leader") or "").strip().upper()
+                weight = _finite_float(item.get("weight", 0.0), "custom_meta_opponents.weight")
+                if not opp_id or not opp_leader or weight <= 0:
+                    continue
+                if not _SAFE_LEADER_RE.fullmatch(opp_leader):
+                    raise ValueError(f"Invalid opponent leader ID: {opp_leader!r}")
+                entry: dict[str, Any] = {
+                    "id": opp_id,
+                    "name": str(item.get("name") or opp_id),
+                    "leader": opp_leader,
+                    "weight": weight,
+                }
+                raw_cards = item.get("cards")
+                if raw_cards is not None:
+                    if not isinstance(raw_cards, dict):
+                        raise TypeError("custom_meta_opponents.cards must be an object.")
+                    cards_clean: dict[str, int] = {}
+                    for k, v in raw_cards.items():
+                        cid = _validate_card_id(k, "custom_meta_opponents.cards")
+                        qty = _strict_int(v, f"custom_meta_opponents.cards[{cid}]")
+                        if qty < 0:
+                            raise ValueError(f"Negative card count for {cid}: {qty}")
+                        if qty > 0:
+                            cards_clean[cid] = qty
+                    if cards_clean:
+                        entry["cards"] = cards_clean
+                for v_key in ("variant_decks", "blind_variant_decks"):
+                    raw_variants = item.get(v_key)
+                    if raw_variants is None:
+                        continue
+                    if not isinstance(raw_variants, list):
+                        raise TypeError(f"custom_meta_opponents.{v_key} must be a list.")
+                    clean_variants: list[dict[str, int]] = []
+                    for vd in raw_variants:
+                        if not isinstance(vd, dict):
+                            raise TypeError(f"Each entry in {v_key} must be an object.")
+                        vd_clean: dict[str, int] = {}
+                        for k, v in vd.items():
+                            cid = _validate_card_id(k, v_key)
+                            qty = _strict_int(v, f"{v_key}[{cid}]")
+                            if qty < 0:
+                                raise ValueError(f"Negative card count for {cid}: {qty}")
+                            if qty > 0:
+                                vd_clean[cid] = qty
+                        if vd_clean:
+                            clean_variants.append(vd_clean)
+                    if clean_variants:
+                        entry[v_key] = clean_variants
+                for l_key in ("variant_labels", "blind_variant_labels"):
+                    raw_labels = item.get(l_key)
+                    if raw_labels is None:
+                        continue
+                    if not isinstance(raw_labels, list):
+                        raise TypeError(f"custom_meta_opponents.{l_key} must be a list.")
+                    if raw_labels:
+                        entry[l_key] = [str(lbl) for lbl in raw_labels]
+                cleaned_opps.append(entry)
+
+        constraints = _parse_constraints_payload(payload.get("constraints"))
 
         cmd = [sys.executable, "-u", "-m", "optcg_opt.cli"]
         if mode == "multi":
-            raw_leaders = payload.get("leaders") or []
-            if isinstance(raw_leaders, str):
-                leaders = [p.strip().upper() for p in raw_leaders.split(",") if p.strip()]
-            else:
-                leaders = [str(p).strip().upper() for p in raw_leaders if str(p).strip()]
-            if not leaders:
-                raise ValueError("Multi mode requires at least one leader ID.")
             cmd += [
                 "run-multi",
                 "--leaders",
@@ -225,57 +411,16 @@ class RunManager:
                 str(dynamic_meta_rounds),
             ]
         else:
-            leader = str(payload.get("leader") or "").strip().upper()
-            if not leader:
-                raise ValueError("Single mode requires a leader ID.")
             cmd += ["run", "--leader", leader]
 
-        # Optional custom meta opponents list written cleanly inside work_dir
-        custom_opps = payload.get("custom_meta_opponents")
         meta_path: Path | None = None
-        if isinstance(custom_opps, list) and custom_opps:
-            cleaned: list[dict[str, Any]] = []
-            for item in custom_opps:
-                if not isinstance(item, dict):
-                    continue
-                opp_id = str(item.get("id") or "").strip()
-                opp_leader = str(item.get("leader") or "").strip().upper()
-                weight = float(item.get("weight", 0.0))
-                if not opp_id or not opp_leader or weight <= 0:
-                    continue
-                entry: dict[str, Any] = {
-                    "id": opp_id,
-                    "name": str(item.get("name") or opp_id),
-                    "leader": opp_leader,
-                    "weight": weight,
-                }
-                if isinstance(item.get("cards"), dict) and item["cards"]:
-                    cards_clean = {str(k).upper(): int(v) for k, v in item["cards"].items() if int(v) > 0}
-                    if cards_clean:
-                        entry["cards"] = cards_clean
-                for v_key in ("variant_decks", "blind_variant_decks"):
-                    raw_variants = item.get(v_key)
-                    if isinstance(raw_variants, list) and raw_variants:
-                        clean_variants = []
-                        for vd in raw_variants:
-                            if isinstance(vd, dict):
-                                vd_clean = {str(k).upper(): int(v) for k, v in vd.items() if int(v) > 0}
-                                if vd_clean:
-                                    clean_variants.append(vd_clean)
-                        if clean_variants:
-                            entry[v_key] = clean_variants
-                for l_key in ("variant_labels", "blind_variant_labels"):
-                    raw_labels = item.get(l_key)
-                    if isinstance(raw_labels, list) and raw_labels:
-                        entry[l_key] = [str(lbl) for lbl in raw_labels]
-                cleaned.append(entry)
-            if cleaned:
-                work_dir.mkdir(parents=True, exist_ok=True)
-                meta_path = work_dir / "ui_custom_meta.yaml"
-                meta_path.write_text(
-                    yaml.safe_dump({"opponents": cleaned}, sort_keys=False, allow_unicode=True),
-                    encoding="utf-8",
-                )
+        if cleaned_opps and write_meta:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            meta_path = work_dir / "ui_custom_meta.yaml"
+            meta_path.write_text(
+                yaml.safe_dump({"opponents": cleaned_opps}, sort_keys=False, allow_unicode=True),
+                encoding="utf-8",
+            )
 
         cmd += [
             "--preset",
@@ -303,7 +448,7 @@ class RunManager:
             "--batch-size",
             str(batch_size),
             "--device",
-            str(payload.get("device") or "auto"),
+            device,
         ]
         if meta_path is not None:
             cmd += ["--meta-config", str(meta_path)]
@@ -320,7 +465,6 @@ class RunManager:
         if resume_path is not None:
             cmd += ["--resume-from", str(resume_path)]
 
-        constraints = _parse_constraints_payload(payload.get("constraints"))
         if constraints.locked_cards:
             cmd += ["--locked-cards", _format_locked_arg(constraints.locked_cards)]
         if constraints.banned_cards:
@@ -350,19 +494,20 @@ class RunManager:
                     lf.write(line + "\n")
                     lf.flush()
                     with self._lock:
-                        self._logs.append(line)
+                        if self._proc is proc:
+                            self._logs.append(line)
         except OSError:
             pass
         finally:
             rc = proc.wait()
             with self._lock:
-                self._state["exit_code"] = rc
-                self._state["ended_at"] = time.time()
-                if self._state["status"] == "stopping":
-                    self._state["status"] = "stopped"
-                else:
-                    self._state["status"] = "succeeded" if rc == 0 else "failed"
                 if self._proc is proc:
+                    self._state["exit_code"] = rc
+                    self._state["ended_at"] = time.time()
+                    if self._state["status"] == "stopping":
+                        self._state["status"] = "stopped"
+                    else:
+                        self._state["status"] = "succeeded" if rc == 0 else "failed"
                     self._proc = None
 
     def start(
@@ -393,16 +538,23 @@ class RunManager:
             raise ValueError("Invalid run_name path.")
 
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
+            if (
+                (self._proc is not None and self._proc.poll() is None)
+                or self._state["status"] in ("running", "stopping")
+                or (self._log_thread is not None and self._log_thread.is_alive())
+            ):
                 raise RuntimeError("An optimization run is already in progress. Stop it before starting a new one.")
 
-            work_dir.mkdir(parents=True, exist_ok=True)
+            validated_cmd, validated_mode = self._build_command(
+                payload, work_dir, write_meta=(cmd_override is None)
+            )
             if cmd_override is not None:
                 cmd = list(cmd_override)
-                mode = str(payload.get("mode") or "single")
+                mode = validated_mode
             else:
-                cmd, mode = self._build_command(payload, work_dir)
+                cmd, mode = validated_cmd, validated_mode
 
+            work_dir.mkdir(parents=True, exist_ok=True)
             self._logs.clear()
             env = dict(os.environ)
             env["PYTHONUNBUFFERED"] = "1"
@@ -442,6 +594,7 @@ class RunManager:
     def stop(self, timeout_s: float = 5.0) -> dict[str, Any]:
         with self._lock:
             proc = self._proc
+            log_thread = self._log_thread
             if proc is None or proc.poll() is not None:
                 return dict(self._state, logs=list(self._logs), stages=[], history=[], live=None)
             self._state["status"] = "stopping"
@@ -469,10 +622,13 @@ class RunManager:
                     proc.kill()
             except OSError:
                 pass
-            proc.wait(timeout=2.0)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
 
-        if self._log_thread is not None:
-            self._log_thread.join(timeout=2.0)
+        if log_thread is not None:
+            log_thread.join(timeout=2.0)
         return self.status()
 
     def _fallback_leading_deck(self, ckpt_dir: Path) -> dict[str, Any] | None:
@@ -492,7 +648,7 @@ class RunManager:
                     "cards": dict(ch["cards"]),
                     "per_matchup": [],
                 }
-        ga_candidates: list[Path] = sorted(ckpt_dir.glob("stage3_ga_c*.json"), reverse=True)
+        ga_candidates: list[Path] = sorted(ckpt_dir.glob("stage3_ga_c*.json"), key=_cycle_num, reverse=True)
         if (ckpt_dir / "stage1_ga.json").is_file():
             ga_candidates.append(ckpt_dir / "stage1_ga.json")
         for p in ga_candidates:
@@ -531,7 +687,7 @@ class RunManager:
             s1_ga = _load_json_safe(ckpt_dir / "stage1_ga.json")
             if s1_ga and isinstance(s1_ga.get("history"), list):
                 history.extend(s1_ga["history"])
-            for p in sorted(ckpt_dir.glob("stage3_ga_c*.json")):
+            for p in sorted(ckpt_dir.glob("stage3_ga_c*.json"), key=_cycle_num):
                 s3_ga = _load_json_safe(p)
                 if s3_ga and isinstance(s3_ga.get("history"), list):
                     history.extend(s3_ga["history"])
@@ -582,11 +738,16 @@ class RunManager:
 
         # Multi-leader fallback progress
         live_candidates: list[tuple[float, Path]] = []
+        work_resolved = work_dir.resolve()
         for pattern in ("rounds/*/leaders/*/checkpoints/live_status.json", "leaders/*/checkpoints/live_status.json"):
             for p in work_dir.glob(pattern):
-                if p.is_file():
+                try:
+                    resolved = p.resolve()
+                except OSError:
+                    continue
+                if resolved.is_relative_to(work_resolved) and resolved.is_file():
                     try:
-                        live_candidates.append((p.stat().st_mtime, p))
+                        live_candidates.append((resolved.stat().st_mtime, resolved))
                     except OSError:
                         pass
         live_multi: dict[str, Any] | None = None
@@ -602,10 +763,27 @@ class RunManager:
         multi_summary = _load_json_safe(work_dir / "multi_leader_summary.json")
         if multi_state or multi_summary:
             completed_rounds = int((multi_state or {}).get("completed_rounds", 0))
+            total_rounds = max(1, int((multi_state or {}).get("total_rounds") or 1))
+            rounds_done = completed_rounds >= total_rounds
             stages = [
-                {"id": "multi_rounds", "label": f"動態 Meta 輪次 ({completed_rounds})", "done": completed_rounds > 0, "active": completed_rounds == 0},
-                {"id": "multi_h2h", "label": "跨領航對戰矩陣", "done": multi_summary is not None, "active": completed_rounds > 0 and multi_summary is None},
-                {"id": "multi_dashboard", "label": "多領航儀表板", "done": (work_dir / "multi_leader_dashboard.html").is_file(), "active": multi_summary is not None and not (work_dir / "multi_leader_dashboard.html").is_file()},
+                {
+                    "id": "multi_rounds",
+                    "label": f"動態 Meta 輪次 ({completed_rounds}/{total_rounds})",
+                    "done": rounds_done,
+                    "active": not rounds_done,
+                },
+                {
+                    "id": "multi_h2h",
+                    "label": "跨領航對戰矩陣",
+                    "done": multi_summary is not None,
+                    "active": rounds_done and multi_summary is None,
+                },
+                {
+                    "id": "multi_dashboard",
+                    "label": "多領航儀表板",
+                    "done": (work_dir / "multi_leader_dashboard.html").is_file(),
+                    "active": multi_summary is not None and not (work_dir / "multi_leader_dashboard.html").is_file(),
+                },
             ]
             return stages, history, live_multi
         return [], history, live_multi
@@ -648,7 +826,9 @@ class UpstreamSyncManager:
         *,
         target_sha: str | None = None,
         target_model_release: str | None = None,
+        on_success: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        clean_sha, clean_rel = validate_sync_targets(target_sha, target_model_release)
         with self._lock:
             if self._state["status"] == "running":
                 raise RuntimeError("Upstream sync is already in progress.")
@@ -666,15 +846,31 @@ class UpstreamSyncManager:
                 res = safe_sync_upstream(
                     artifacts_dir,
                     open_optcg_dir,
-                    target_sha=target_sha,
-                    target_model_release=target_model_release,
+                    target_sha=clean_sha,
+                    target_model_release=clean_rel,
                 )
+                reload_err: str | None = None
+                if res.get("ok") and on_success is not None:
+                    try:
+                        on_success()
+                    except (
+                        OSError,
+                        RuntimeError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        json.JSONDecodeError,
+                    ) as exc:
+                        reload_err = str(exc)
                 with self._lock:
                     self._state["result"] = res
                     self._state["ended_at"] = time.time()
-                    if res.get("ok"):
+                    if res.get("ok") and reload_err is None:
                         self._state["status"] = "succeeded"
                         self._state["error"] = None
+                    elif reload_err is not None:
+                        self._state["status"] = "failed"
+                        self._state["error"] = f"Artifacts synced but reload failed: {reload_err}"
                     else:
                         self._state["status"] = "failed"
                         self._state["error"] = str(res.get("error") or "Upstream sync failed.")
@@ -684,6 +880,7 @@ class UpstreamSyncManager:
                 ValueError,
                 TypeError,
                 KeyError,
+                json.JSONDecodeError,
                 subprocess.SubprocessError,
             ) as exc:  # pragma: no cover - defensive guard
                 with self._lock:
@@ -691,6 +888,19 @@ class UpstreamSyncManager:
                     self._state["error"] = str(exc)
                     self._state["result"] = {"ok": False, "error": str(exc), "rolled_back": True}
                     self._state["ended_at"] = time.time()
+            finally:
+                with self._lock:
+                    if self._state["status"] == "running":
+                        self._state["status"] = "failed"
+                        self._state["error"] = (
+                            self._state["error"] or "Unexpected error during upstream sync."
+                        )
+                        self._state["result"] = self._state["result"] or {
+                            "ok": False,
+                            "error": self._state["error"],
+                            "rolled_back": False,
+                        }
+                        self._state["ended_at"] = time.time()
 
         threading.Thread(target=_worker, daemon=True).start()
         return snap
@@ -713,31 +923,52 @@ class UIContext:
         self.artifacts_dir = artifacts_dir.resolve()
         self.runs_dir = runs_dir.resolve()
         self.runs_dir.mkdir(parents=True, exist_ok=True)
-        catalog_path = self.artifacts_dir / "legality-catalog.json"
-        if not catalog_path.is_file():
-            raise FileNotFoundError(f"Missing legality catalog at {catalog_path}")
-        self.catalog = CardCatalog.from_json(catalog_path)
-        assets_data = _load_json_safe(self.artifacts_dir / "compact-assets.json")
-        raw_decks = (assets_data or {}).get("decks")
-        self.assets_decks: dict[str, Any] = raw_decks if isinstance(raw_decks, dict) else {}
-        self.models_dir = self.artifacts_dir / "models" / "model-v74-ppo"
+        self._ctx_lock = threading.RLock()
+        self.catalog: CardCatalog
+        self.assets_decks: dict[str, Any]
+        self.model_release: str
+        self.models_dir: Path
+        self.reload_artifacts()
         self.run_manager = RunManager(self.artifacts_dir, self.runs_dir)
         self.upstream_sync = UpstreamSyncManager()
         self._run_cmd_factory = run_cmd_factory
+
+    def reload_artifacts(self) -> None:
+        """Reload legality catalog, compact assets, and active model release from disk."""
+        catalog_path = self.artifacts_dir / "legality-catalog.json"
+        if not catalog_path.is_file():
+            raise FileNotFoundError(f"Missing legality catalog at {catalog_path}")
+        catalog = CardCatalog.from_json(catalog_path)
+        assets_data = _load_json_safe(self.artifacts_dir / "compact-assets.json")
+        raw_decks = (assets_data or {}).get("decks")
+        assets_decks: dict[str, Any] = raw_decks if isinstance(raw_decks, dict) else {}
+        model_release = resolve_active_model_release(self.artifacts_dir)
+        models_dir = self.artifacts_dir / "models" / model_release
+        with self._ctx_lock:
+            self.catalog = catalog
+            self.assets_decks = assets_decks
+            self.model_release = model_release
+            self.models_dir = models_dir
+
+    def _snapshot_artifacts(self) -> tuple[CardCatalog, dict[str, Any], str, Path]:
+        with self._ctx_lock:
+            return self.catalog, self.assets_decks, self.model_release, self.models_dir
 
     def has_specialist(self, leader_id: str) -> bool:
         lid = leader_id.strip().lower()
         if not lid:
             return False
-        return (self.models_dir / f"scorer-adapter-{lid}.json").is_file()
+        _, _, _, models_dir = self._snapshot_artifacts()
+        return (models_dir / f"scorer-adapter-{lid}.json").is_file()
 
     def _enrich_leading_deck(self, ld: dict[str, Any]) -> dict[str, Any]:
+        catalog, _, _, _ = self._snapshot_artifacts()
         leader = str(ld.get("leader") or "").upper()
         cards_raw = ld.get("cards") if isinstance(ld.get("cards"), dict) else {}
         cards = {str(k).upper(): int(v) for k, v in cards_raw.items() if int(v) > 0}
         card_rows: list[dict[str, Any]] = []
         for cid, qty in sorted(cards.items()):
-            info = self.catalog.cards.get(cid)
+            info = catalog.cards.get(cid)
             card_rows.append(
                 {
                     "card_id": cid,
@@ -754,8 +985,8 @@ class UIContext:
         if not out.get("sim_text") and leader and cards:
             out["sim_text"] = Deck(leader=leader, cards=cards).to_sim_text()
         if not isinstance(out.get("diff_vs_human"), dict) and leader and cards:
-            human = self.catalog.default_community_deck(leader)
-            out["diff_vs_human"] = compute_deck_diff(Deck(leader=leader, cards=cards), human, self.catalog)
+            human = catalog.default_community_deck(leader)
+            out["diff_vs_human"] = compute_deck_diff(Deck(leader=leader, cards=cards), human, catalog)
         return out
 
     def run_status_payload(self) -> dict[str, Any]:
@@ -779,37 +1010,41 @@ class UIContext:
         scope: str = "final",
         leader: str | None = None,
     ) -> Path | None:
-        if not _is_safe_run_name(run_name) or not _SAFE_FILENAME_RE.match(filename) or ".." in filename:
+        if not _is_safe_run_name(run_name) or not _SAFE_FILENAME_RE.fullmatch(filename) or ".." in filename:
             return None
         if scope not in ("live", "final"):
             return None
-        if scope == "final":
-            candidate = _safe_child_path(self.runs_dir, run_name, "reports", "replays", filename)
-            return candidate if candidate is not None and candidate.is_file() else None
-
         run_dir = _safe_child_path(self.runs_dir, run_name)
         if run_dir is None or not run_dir.is_dir():
             return None
+        if scope == "final":
+            candidate = _safe_child_path(run_dir, "reports", "replays", filename)
+            return candidate if candidate is not None and candidate.is_file() else None
+
         leader_clean = leader.strip().upper() if leader else ""
         if leader_clean:
-            if not _SAFE_LEADER_RE.match(leader_clean):
+            if not _SAFE_LEADER_RE.fullmatch(leader_clean):
                 return None
-            direct = _safe_child_path(self.runs_dir, run_name, "leaders", leader_clean, "checkpoints", "live_replays", filename)
+            direct = _safe_child_path(run_dir, "leaders", leader_clean, "checkpoints", "live_replays", filename)
             if direct is not None and direct.is_file():
                 return direct
-            rounds_dir = _safe_child_path(self.runs_dir, run_name, "rounds")
+            rounds_dir = _safe_child_path(run_dir, "rounds")
             if rounds_dir is not None and rounds_dir.is_dir():
                 round_matches = sorted(
                     rounds_dir.glob(f"*/leaders/{leader_clean}/checkpoints/live_replays/{filename}"),
                     reverse=True,
                 )
                 for m in round_matches:
-                    resolved = m.resolve()
-                    if resolved.is_relative_to(self.runs_dir.resolve()) and resolved.is_file():
+                    try:
+                        rel_parts = m.relative_to(run_dir).parts
+                    except ValueError:
+                        continue
+                    resolved = _safe_child_path(run_dir, *rel_parts)
+                    if resolved is not None and resolved.is_file():
                         return resolved
             return None
 
-        single = _safe_child_path(self.runs_dir, run_name, "checkpoints", "live_replays", filename)
+        single = _safe_child_path(run_dir, "checkpoints", "live_replays", filename)
         if single is not None and single.is_file():
             return single
         # Fallback scan if leader wasn't passed for a multi-leader run
@@ -819,8 +1054,12 @@ class UIContext:
             "leaders/*/checkpoints/live_replays",
         ):
             for d in run_dir.glob(pattern):
-                cand = _safe_child_path(d, filename)
-                if cand is not None and cand.is_file() and cand.is_relative_to(self.runs_dir.resolve()):
+                try:
+                    rel_parts = d.relative_to(run_dir).parts
+                except ValueError:
+                    continue
+                cand = _safe_child_path(run_dir, *rel_parts, filename)
+                if cand is not None and cand.is_file():
                     try:
                         matches.append((cand.stat().st_mtime, cand))
                     except OSError:
@@ -831,14 +1070,15 @@ class UIContext:
         return None
 
     def bootstrap_payload(self) -> dict[str, Any]:
+        catalog, _, model_release, models_dir = self._snapshot_artifacts()
         leaders: list[dict[str, Any]] = []
-        for card in sorted(self.catalog.cards.values(), key=lambda c: c.card_number):
+        for card in sorted(catalog.cards.values(), key=lambda c: c.card_number):
             if card.category != "leader":
                 continue
             if card.card_number.startswith("FIX-") or "Fixture" in card.types:
                 continue
-            ad_path = self.models_dir / f"scorer-adapter-{card.card_number.lower()}.json"
-            default_deck = self.catalog.default_community_deck(card.card_number)
+            ad_path = models_dir / f"scorer-adapter-{card.card_number.lower()}.json"
+            default_deck = catalog.default_community_deck(card.card_number)
             leaders.append(
                 {
                     "cardNumber": card.card_number,
@@ -862,7 +1102,8 @@ class UIContext:
                 if not isinstance(entry, dict):
                     continue
                 item = dict(entry)
-                item["hasSpecialist"] = self.has_specialist(str(item.get("leader") or ""))
+                lid = str(item.get("leader") or "").strip().lower()
+                item["hasSpecialist"] = bool(lid) and (models_dir / f"scorer-adapter-{lid}.json").is_file()
                 out.append(item)
             return out
 
@@ -880,25 +1121,27 @@ class UIContext:
             "device": {"cuda": cuda_ok, "name": gpu_name},
             "upstream": {
                 "current_sha": str(manifest["pinnedSha"]) if manifest.get("pinnedSha") else None,
-                "current_model_release": str(manifest["modelRelease"]) if manifest.get("modelRelease") else None,
+                "current_model_release": str(manifest["modelRelease"]) if manifest.get("modelRelease") else model_release,
             },
             "runsDir": str(self.runs_dir),
             "artifactsDir": str(self.artifacts_dir),
         }
 
     def opponent_variants_payload(self, leader_id: str, fmt: str = "standard") -> dict[str, Any]:
+        catalog, _, _, models_dir = self._snapshot_artifacts()
         leader = leader_id.strip().upper()
-        if not leader or not _SAFE_LEADER_RE.match(leader):
+        if not leader or not _SAFE_LEADER_RE.fullmatch(leader):
             raise ValueError(f"Invalid leader ID: {leader_id}")
         fmt_norm = fmt.strip().lower()
         if fmt_norm not in ("standard", "extra"):
             raise ValueError(f"Unsupported format: {fmt}")
-        data = select_leader_variants(self.catalog, leader)
+        data = select_leader_variants(catalog, leader)
         data["format"] = fmt_norm
-        data["has_specialist"] = self.has_specialist(leader)
+        data["has_specialist"] = (models_dir / f"scorer-adapter-{leader.lower()}.json").is_file()
         return data
 
     def parse_opponent_deck_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        catalog, _, _, models_dir = self._snapshot_artifacts()
         text = str(payload.get("text") or "").strip()
         if not text:
             raise ValueError("Deck text must not be empty.")
@@ -906,9 +1149,9 @@ class UIContext:
         if fmt_norm not in ("standard", "extra"):
             raise ValueError(f"Unsupported format: {fmt_norm}")
         deck = Deck.from_sim_text(text)
-        validator = DeckValidator(self.catalog, format_name=fmt_norm)
+        validator = DeckValidator(catalog, format_name=fmt_norm)
         errors = validator.validate(deck)
-        leader_info = self.catalog.cards.get(deck.leader)
+        leader_info = catalog.cards.get(deck.leader)
         return {
             "valid": len(errors) == 0,
             "errors": errors,
@@ -916,7 +1159,7 @@ class UIContext:
             "leader_name": leader_info.name if leader_info is not None else deck.leader,
             "cards": dict(deck.cards),
             "total_cards": deck.total_cards(),
-            "has_specialist": self.has_specialist(deck.leader),
+            "has_specialist": (models_dir / f"scorer-adapter-{deck.leader.lower()}.json").is_file(),
         }
 
     def _load_run_summary_for_compare(self, run_name: str) -> dict[str, Any] | None:
@@ -924,7 +1167,10 @@ class UIContext:
         if run_dir is None or not run_dir.is_dir():
             return None
         for rel in (("reports", "summary.json"), ("checkpoints", "final_summary.json")):
-            data = _load_json_safe(run_dir.joinpath(*rel))
+            cand = _safe_child_path(run_dir, *rel)
+            if cand is None:
+                continue
+            data = _load_json_safe(cand)
             if data is not None:
                 return data
         return None
@@ -936,7 +1182,8 @@ class UIContext:
         sum_b = self._load_run_summary_for_compare(run_b)
         if sum_a is None or sum_b is None:
             return None
-        res = compare_run_summaries(sum_a, sum_b, self.catalog)
+        catalog, _, _, _ = self._snapshot_artifacts()
+        res = compare_run_summaries(sum_a, sum_b, catalog)
         res["run_a"] = run_a
         res["run_b"] = run_b
         return res
@@ -948,6 +1195,7 @@ class UIContext:
         allowed_sets: list[str] | None = None,
         max_set_number: int | None = None,
     ) -> dict[str, Any]:
+        catalog, _, _, _ = self._snapshot_artifacts()
         leader = leader_id.strip().upper()
         fmt_norm = fmt.strip().lower()
         if fmt_norm not in ("standard", "extra"):
@@ -956,9 +1204,9 @@ class UIContext:
             allowed_sets=allowed_sets or [],
             max_set_number=max_set_number,
         )
-        validator = DeckValidator(self.catalog, constraints=constraints, format_name=fmt_norm)
+        validator = DeckValidator(catalog, constraints=constraints, format_name=fmt_norm)
         cards = validator.legal_pool(leader)
-        default_deck = self.catalog.default_community_deck(leader)
+        default_deck = catalog.default_community_deck(leader)
         return {
             "leader": leader,
             "format": fmt_norm,
@@ -984,37 +1232,58 @@ class UIContext:
         }
 
     def validate_deck_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        catalog, _, _, _ = self._snapshot_artifacts()
         leader = str(payload.get("leader") or "").strip().upper()
         fmt = str(payload.get("format") or payload.get("format_name") or "standard").strip().lower()
+        if fmt not in ("standard", "extra"):
+            raise ValueError(f"Unsupported format: {fmt}")
         raw_cards = payload.get("cards") or {}
         if not isinstance(raw_cards, dict):
             raise TypeError("cards must be an object mapping card ID to quantity.")
-        cards = {str(k).strip().upper(): int(v) for k, v in raw_cards.items() if int(v) > 0}
+        cards = {
+            str(k).strip().upper(): _strict_int(v, f"cards[{k}]")
+            for k, v in raw_cards.items()
+            if _strict_int(v, f"cards[{k}]") > 0
+        }
         constraints = _parse_constraints_payload(payload.get("constraints"))
-        validator = DeckValidator(self.catalog, constraints=constraints, format_name=fmt)
+        validator = DeckValidator(catalog, constraints=constraints, format_name=fmt)
         deck = Deck(leader=leader, cards=cards)
         errors = validator.validate(deck)
         return {
             "valid": len(errors) == 0,
             "errors": errors,
-            "profile": self.catalog.deck_profile(deck),
+            "profile": catalog.deck_profile(deck),
             "simText": deck.to_sim_text(),
         }
 
     def list_runs_payload(self) -> list[dict[str, Any]]:
         if not self.runs_dir.is_dir():
             return []
+        runs_resolved = self.runs_dir.resolve()
         entries: list[tuple[float, dict[str, Any]]] = []
         for child in self.runs_dir.iterdir():
-            if not child.is_dir() or not _is_safe_run_name(child.name):
+            if child.is_symlink() or not child.is_dir() or not _is_safe_run_name(child.name):
                 continue
-            single_sum = _load_json_safe(child / "reports" / "summary.json")
-            multi_sum = _load_json_safe(child / "multi_leader_summary.json")
-            run_cfg = _load_json_safe(child / "run_config.json")
-            if single_sum is None and multi_sum is None and run_cfg is None:
+            try:
+                child_resolved = child.resolve()
+                if not child_resolved.is_relative_to(runs_resolved):
+                    continue
+                mtime = child_resolved.stat().st_mtime
+            except OSError:
                 continue
-            mtime = child.stat().st_mtime
+            single_sum_path = _safe_child_path(child_resolved, "reports", "summary.json")
+            multi_sum_path = _safe_child_path(child_resolved, "multi_leader_summary.json")
+            run_cfg_path = _safe_child_path(child_resolved, "run_config.json")
+            multi_cfg_path = _safe_child_path(child_resolved, "multi_leader_config.json")
+            single_sum = _load_json_safe(single_sum_path) if single_sum_path is not None else None
+            multi_sum = _load_json_safe(multi_sum_path) if multi_sum_path is not None else None
+            run_cfg = _load_json_safe(run_cfg_path) if run_cfg_path is not None else None
+            has_multi_cfg = multi_cfg_path is not None and multi_cfg_path.is_file()
+            multi_cfg = _load_json_safe(multi_cfg_path) if has_multi_cfg else None
+            if single_sum is None and multi_sum is None and run_cfg is None and not has_multi_cfg:
+                continue
             if multi_sum is not None:
+                multi_dash = _safe_child_path(child_resolved, "multi_leader_dashboard.html")
                 info: dict[str, Any] = {
                     "run_name": child.name,
                     "mode": "multi",
@@ -1022,11 +1291,13 @@ class UIContext:
                     "preset": multi_sum.get("preset"),
                     "format_name": multi_sum.get("format_name", "standard"),
                     "objective": multi_sum.get("objective", "weighted"),
-                    "has_dashboard": (child / "multi_leader_dashboard.html").is_file(),
+                    "has_summary": True,
+                    "has_dashboard": multi_dash is not None and multi_dash.is_file(),
                     "mtime": mtime,
                 }
             elif single_sum is not None:
                 champ_val = (single_sum.get("validation") or {}).get("champion") or {}
+                single_dash = _safe_child_path(child_resolved, "reports", "dashboard.html")
                 info = {
                     "run_name": child.name,
                     "mode": "single",
@@ -1036,7 +1307,22 @@ class UIContext:
                     "format_name": single_sum.get("format_name", "standard"),
                     "objective": single_sum.get("objective", "weighted"),
                     "heldout_wr": champ_val.get("weighted_wr"),
-                    "has_dashboard": (child / "reports" / "dashboard.html").is_file(),
+                    "has_summary": True,
+                    "has_dashboard": single_dash is not None and single_dash.is_file(),
+                    "mtime": mtime,
+                }
+            elif has_multi_cfg:
+                preset_raw = (multi_cfg or {}).get("preset")
+                preset_name = preset_raw.get("name") if isinstance(preset_raw, dict) else preset_raw
+                info = {
+                    "run_name": child.name,
+                    "mode": "multi",
+                    "leaders": list((multi_cfg or {}).get("leaders") or []),
+                    "preset": preset_name,
+                    "format_name": (multi_cfg or {}).get("format_name", "standard"),
+                    "objective": (multi_cfg or {}).get("objective", "weighted"),
+                    "has_summary": False,
+                    "has_dashboard": False,
                     "mtime": mtime,
                 }
             else:
@@ -1048,6 +1334,7 @@ class UIContext:
                     "format_name": (run_cfg or {}).get("format_name", "standard"),
                     "objective": (run_cfg or {}).get("objective", "weighted"),
                     "heldout_wr": None,
+                    "has_summary": False,
                     "has_dashboard": False,
                     "mtime": mtime,
                 }
@@ -1062,32 +1349,48 @@ class UIContext:
         if run_dir is None or not run_dir.is_dir():
             return None
 
-        multi_sum = _load_json_safe(run_dir / "multi_leader_summary.json")
+        multi_sum_path = _safe_child_path(run_dir, "multi_leader_summary.json")
+        multi_sum = _load_json_safe(multi_sum_path) if multi_sum_path is not None else None
         if multi_sum is not None:
+            multi_dash_path = _safe_child_path(run_dir, "multi_leader_dashboard.html")
             return {
                 "run_name": run_name,
                 "mode": "multi",
                 "summary": multi_sum,
-                "has_dashboard": (run_dir / "multi_leader_dashboard.html").is_file(),
+                "has_dashboard": multi_dash_path is not None and multi_dash_path.is_file(),
             }
 
-        single_sum = _load_json_safe(run_dir / "reports" / "summary.json")
+        single_sum_path = _safe_child_path(run_dir, "reports", "summary.json")
+        single_sum = _load_json_safe(single_sum_path) if single_sum_path is not None else None
         if single_sum is not None:
-            deck_txt_path = run_dir / "reports" / "champion_deck.txt"
-            deck_txt = deck_txt_path.read_text(encoding="utf-8") if deck_txt_path.is_file() else ""
-            replays_dir = run_dir / "reports" / "replays"
-            replay_files = (
-                sorted(p.name for p in replays_dir.iterdir() if p.is_file() and p.suffix == ".jsonl")
-                if replays_dir.is_dir()
-                else []
-            )
+            deck_txt_path = _safe_child_path(run_dir, "reports", "champion_deck.txt")
+            deck_txt = ""
+            if deck_txt_path is not None and deck_txt_path.is_file():
+                try:
+                    deck_txt = deck_txt_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    deck_txt = ""
+            replays_dir = _safe_child_path(run_dir, "reports", "replays")
+            replay_files: list[str] = []
+            if replays_dir is not None and replays_dir.is_dir():
+                try:
+                    for p in replays_dir.iterdir():
+                        if p.is_symlink() or not p.is_file() or p.suffix != ".jsonl":
+                            continue
+                        safe_p = _safe_child_path(run_dir, "reports", "replays", p.name)
+                        if safe_p is not None and safe_p.is_file():
+                            replay_files.append(p.name)
+                except OSError:
+                    replay_files = []
+                replay_files.sort()
+            single_dash_path = _safe_child_path(run_dir, "reports", "dashboard.html")
             return {
                 "run_name": run_name,
                 "mode": "single",
                 "summary": single_sum,
                 "champion_deck_text": deck_txt,
                 "replay_files": replay_files,
-                "has_dashboard": (run_dir / "reports" / "dashboard.html").is_file(),
+                "has_dashboard": single_dash_path is not None and single_dash_path.is_file(),
             }
         return None
 
@@ -1099,7 +1402,8 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
             return
 
         def _send_json(self, code: int, payload: Any) -> None:
-            body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            safe_payload = sanitize_json_value(payload)
+            body = json.dumps(safe_payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -1118,9 +1422,23 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(data)
 
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None or not str(raw_len).strip():
+                length = 0
+            else:
+                try:
+                    length = int(str(raw_len).strip())
+                except ValueError as exc:
+                    raise ValueError("Invalid Content-Length header.") from exc
+            if length < 0:
+                raise ValueError("Negative Content-Length header.")
             if length > 2 * 1024 * 1024:
-                raise ValueError("Request body too large.")
+                raise _PayloadTooLargeError("Request body too large.")
+            if length > 0:
+                ct_raw = (self.headers.get("Content-Type") or "").strip().lower()
+                media_type = ct_raw.split(";", 1)[0].strip()
+                if media_type != "application/json":
+                    raise _UnsupportedMediaTypeError("Content-Type must be application/json.")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
@@ -1133,8 +1451,14 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
             qs = parse_qs(parsed.query)
 
             if path == "/" or path == "/index.html":
-                idx = UI_ASSETS_DIR / "index.html"
-                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", idx.read_bytes())
+                idx = _safe_child_path(UI_ASSETS_DIR, "index.html")
+                if idx is None or not idx.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Index asset missing."})
+                    return
+                try:
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", idx.read_bytes())
+                except OSError as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                 return
 
             if path.startswith("/assets/"):
@@ -1147,7 +1471,10 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                 if asset_path is None or not asset_path.is_file():
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Asset missing."})
                     return
-                self._send_bytes(HTTPStatus.OK, ctype, asset_path.read_bytes())
+                try:
+                    self._send_bytes(HTTPStatus.OK, ctype, asset_path.read_bytes())
+                except OSError as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                 return
 
             if path == "/api/bootstrap":
@@ -1163,8 +1490,14 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                 allowed_raw = (qs.get("allowed_sets") or [""])[0]
                 allowed = [p.strip().upper() for p in allowed_raw.split(",") if p.strip()]
                 max_set_raw = (qs.get("max_set_number") or [""])[0].strip()
-                max_set = int(max_set_raw) if max_set_raw.isdigit() and int(max_set_raw) > 0 else None
                 try:
+                    if max_set_raw:
+                        if not (max_set_raw.isascii() and max_set_raw.isdigit()):
+                            raise ValueError(f"Invalid max_set_number: {max_set_raw!r}")
+                        parsed_max_set = int(max_set_raw)
+                        max_set = parsed_max_set if parsed_max_set > 0 else None
+                    else:
+                        max_set = None
                     self._send_json(HTTPStatus.OK, ctx.pool_payload(leader, fmt, allowed, max_set))
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -1215,7 +1548,7 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, cmp_data)
                 return
 
-            # /api/runs/<run_name>/summary | /dashboard | /replays/<file> | /live-replays/<file> | /replay-timeline
+            # /api/runs/<run_name>/summary | /dashboard | /leaders/<LID>/reports/dashboard.html | /replays/<file> | /live-replays/<file> | /replay-timeline
             if path.startswith("/api/runs/"):
                 rest = path[len("/api/runs/") :].split("/")
                 if len(rest) == 2 and rest[1] == "summary":
@@ -1236,17 +1569,45 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid run name."})
                         return
                     run_dir = _safe_child_path(ctx.runs_dir, run_name)
+                    if run_dir is None or not run_dir.is_dir():
+                        self._send_json(HTTPStatus.BAD_REQUEST if run_dir is None else HTTPStatus.NOT_FOUND, {"error": "Dashboard HTML not found."})
+                        return
+                    for rel in (
+                        ("multi_leader_dashboard.html",),
+                        ("reports", "dashboard.html"),
+                    ):
+                        candidate = _safe_child_path(run_dir, *rel)
+                        if candidate is not None and candidate.is_file():
+                            try:
+                                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", candidate.read_bytes())
+                            except OSError as exc:
+                                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                            return
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Dashboard HTML not found."})
+                    return
+
+                if (
+                    len(rest) == 5
+                    and rest[1] == "leaders"
+                    and rest[3] == "reports"
+                    and rest[4] == "dashboard.html"
+                ):
+                    run_name, leader_id = rest[0], rest[2]
+                    if not _is_safe_run_name(run_name) or not _SAFE_LEADER_RE.fullmatch(leader_id.upper()):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid leader dashboard path."})
+                        return
+                    run_dir = _safe_child_path(ctx.runs_dir, run_name)
                     if run_dir is None:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid path."})
                         return
-                    for candidate in (
-                        run_dir / "multi_leader_dashboard.html",
-                        run_dir / "reports" / "dashboard.html",
-                    ):
-                        if candidate.is_file():
-                            self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", candidate.read_bytes())
-                            return
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Dashboard HTML not found."})
+                    candidate = _safe_child_path(run_dir, "leaders", leader_id, "reports", "dashboard.html")
+                    if candidate is None or not candidate.is_file():
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Leader dashboard HTML not found."})
+                        return
+                    try:
+                        self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", candidate.read_bytes())
+                    except OSError as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                     return
 
                 if len(rest) == 2 and rest[1] == "replay-timeline":
@@ -1257,9 +1618,9 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                     if (
                         not _is_safe_run_name(run_name)
                         or scope not in ("live", "final")
-                        or not _SAFE_FILENAME_RE.match(filename)
+                        or not _SAFE_FILENAME_RE.fullmatch(filename)
                         or ".." in filename
-                        or (leader_opt is not None and not _SAFE_LEADER_RE.match(leader_opt.upper()))
+                        or (leader_opt is not None and not _SAFE_LEADER_RE.fullmatch(leader_opt.upper()))
                     ):
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid replay timeline query."})
                         return
@@ -1267,11 +1628,13 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                     if replay_path is None:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Replay file not found."})
                         return
-                    timeline = parse_replay_timeline(
-                        replay_path.read_text(encoding="utf-8"),
-                        ctx.catalog,
-                        ctx.assets_decks,
-                    )
+                    try:
+                        replay_text = replay_path.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError) as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                        return
+                    catalog, assets_decks, _, _ = ctx._snapshot_artifacts()
+                    timeline = parse_replay_timeline(replay_text, catalog, assets_decks)
                     self._send_json(HTTPStatus.OK, timeline)
                     return
 
@@ -1280,9 +1643,9 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                     leader_opt = (qs.get("leader") or [""])[0].strip() or None
                     if (
                         not _is_safe_run_name(run_name)
-                        or not _SAFE_FILENAME_RE.match(filename)
+                        or not _SAFE_FILENAME_RE.fullmatch(filename)
                         or ".." in filename
-                        or (leader_opt is not None and not _SAFE_LEADER_RE.match(leader_opt.upper()))
+                        or (leader_opt is not None and not _SAFE_LEADER_RE.fullmatch(leader_opt.upper()))
                     ):
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid live replay path."})
                         return
@@ -1291,12 +1654,15 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Live replay file not found."})
                         return
                     ctype = mimetypes.guess_type(filename)[0] or "application/x-ndjson"
-                    self._send_bytes(HTTPStatus.OK, ctype, replay_path.read_bytes(), download_name=filename)
+                    try:
+                        self._send_bytes(HTTPStatus.OK, ctype, replay_path.read_bytes(), download_name=filename)
+                    except OSError as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                     return
 
                 if len(rest) == 3 and rest[1] == "replays":
                     run_name, filename = rest[0], rest[2]
-                    if not _is_safe_run_name(run_name) or not _SAFE_FILENAME_RE.match(filename) or ".." in filename:
+                    if not _is_safe_run_name(run_name) or not _SAFE_FILENAME_RE.fullmatch(filename) or ".." in filename:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid replay path."})
                         return
                     replay_path = ctx.resolve_replay_path(run_name, filename, scope="final")
@@ -1304,7 +1670,10 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Replay file not found."})
                         return
                     ctype = mimetypes.guess_type(filename)[0] or "application/x-ndjson"
-                    self._send_bytes(HTTPStatus.OK, ctype, replay_path.read_bytes(), download_name=filename)
+                    try:
+                        self._send_bytes(HTTPStatus.OK, ctype, replay_path.read_bytes(), download_name=filename)
+                    except OSError as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                     return
 
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid runs endpoint."})
@@ -1317,7 +1686,13 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
             path = unquote(parsed.path)
             try:
                 body = self._read_json_body()
-            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            except _UnsupportedMediaTypeError as exc:
+                self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": str(exc)})
+                return
+            except _PayloadTooLargeError as exc:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)})
+                return
+            except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
@@ -1336,17 +1711,36 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/upstream/sync":
-                raw_sha = body.get("target_sha")
-                raw_rel = body.get("target_model_release")
-                target_sha = str(raw_sha).strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
-                target_rel = str(raw_rel).strip() if isinstance(raw_rel, str) and raw_rel.strip() else None
+                def _opt_sync_arg(val: Any) -> Any:
+                    if val is None:
+                        return None
+                    if isinstance(val, str):
+                        stripped = val.strip()
+                        return stripped if stripped else None
+                    return val
+
                 try:
-                    st = ctx.upstream_sync.start(
-                        ctx.artifacts_dir,
-                        REPO_ROOT / ".cache" / "open-optcg",
-                        target_sha=target_sha,
-                        target_model_release=target_rel,
+                    target_sha, target_rel = validate_sync_targets(
+                        _opt_sync_arg(body.get("target_sha")),
+                        _opt_sync_arg(body.get("target_model_release")),
                     )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
+                try:
+                    with ctx._ctx_lock:
+                        if ctx.run_manager.status()["status"] in ("running", "stopping"):
+                            raise RuntimeError(
+                                "Cannot sync upstream while an optimization run is active."
+                            )
+                        st = ctx.upstream_sync.start(
+                            ctx.artifacts_dir,
+                            REPO_ROOT / ".cache" / "open-optcg",
+                            target_sha=target_sha,
+                            target_model_release=target_rel,
+                            on_success=ctx.reload_artifacts,
+                        )
                     self._send_json(HTTPStatus.ACCEPTED, st)
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -1356,10 +1750,15 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/runs/start":
                 try:
-                    cmd_override = ctx._run_cmd_factory(body) if ctx._run_cmd_factory else None
-                    st = ctx.run_manager.start(body, cmd_override=cmd_override)
+                    with ctx._ctx_lock:
+                        if ctx.upstream_sync.status()["status"] == "running":
+                            raise RuntimeError(
+                                "Cannot start an optimization run while upstream sync is running."
+                            )
+                        cmd_override = ctx._run_cmd_factory(body) if ctx._run_cmd_factory else None
+                        st = ctx.run_manager.start(body, cmd_override=cmd_override)
                     self._send_json(HTTPStatus.ACCEPTED, st)
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 except RuntimeError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})

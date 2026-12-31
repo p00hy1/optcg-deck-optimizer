@@ -723,3 +723,248 @@ def test_v2_run_manager_build_command_flags_and_resume_validation(tmp_path: Path
         "res-attr-role-filters",
     ):
         assert f'id="{elem_id}"' in html_body, f"Missing element #{elem_id}"
+
+
+def test_track5_upstream_sync_validation_csrf_and_content_length(ui_url):
+    import http.client
+    from urllib.parse import urlparse
+
+    base, _ = ui_url
+    parsed = urlparse(base)
+
+    # Option-injection SHA and traversal model release rejected with 400
+    c_sha, b_sha = _http_post(f"{base}/api/upstream/sync", {"target_sha": "--upload-pack=evil"})
+    assert c_sha == 400 and "error" in b_sha
+
+    c_rel, b_rel = _http_post(f"{base}/api/upstream/sync", {"target_model_release": "../../etc"})
+    assert c_rel == 400 and "error" in b_rel
+
+    # Non-JSON Content-Type on non-empty POST rejected with 415
+    req = urllib.request.Request(
+        f"{base}/api/validate-deck",
+        data=b"{}",
+        headers={"Content-Type": "text/plain"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        urllib.request.urlopen(req, timeout=10)
+    assert exc_info.value.code == 415
+
+    # Non-integer / negative Content-Length -> 400, oversized Content-Length -> 413
+    for hdr_val, expected in (("abc", 400), ("-5", 400), (str(2 * 1024 * 1024 + 1), 413)):
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+        try:
+            conn.putrequest("POST", "/api/validate-deck")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", hdr_val)
+            conn.endheaders()
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == expected, f"Content-Length={hdr_val} expected {expected}, got {resp.status}"
+        finally:
+            conn.close()
+
+
+def test_track5_symlink_escapes_and_multi_leader_dashboard_route(ui_url, tmp_path: Path):
+    base, runs_dir = ui_url
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP_SECRET", encoding="utf-8")
+
+    # Symlink escapes inside an existing run directory
+    sym_run = runs_dir / "sym_escape_run"
+    (sym_run / "reports" / "replays").mkdir(parents=True)
+    (sym_run / "reports" / "dashboard.html").symlink_to(secret)
+    (sym_run / "reports" / "summary.json").symlink_to(secret)
+    (sym_run / "reports" / "replays" / "leak.jsonl").symlink_to(secret)
+
+    c_dash, dash_body, _ = _http_get(f"{base}/api/runs/sym_escape_run/dashboard")
+    assert c_dash in (400, 404) and "TOP_SECRET" not in dash_body
+
+    c_sum, sum_body, _ = _http_get(f"{base}/api/runs/sym_escape_run/summary")
+    assert c_sum in (400, 404) and "TOP_SECRET" not in sum_body
+
+    c_rep, rep_body, _ = _http_get(f"{base}/api/runs/sym_escape_run/replays/leak.jsonl")
+    assert c_rep in (400, 404) and "TOP_SECRET" not in rep_body
+
+    # Symlinked run directory itself must be skipped from listing
+    sym_dir = runs_dir / "sym_dir_run"
+    sym_dir.symlink_to(runs_dir / "demo_op18_060")
+    _, raw_list, _ = _http_get(f"{base}/api/runs/list")
+    run_names = [r["run_name"] for r in json.loads(raw_list)["runs"]]
+    assert "sym_dir_run" not in run_names
+
+    # Multi-leader sub-dashboard route
+    multi_run = runs_dir / "demo_multi_run"
+    sub_dash = multi_run / "leaders" / "OP18-060" / "reports" / "dashboard.html"
+    sub_dash.parent.mkdir(parents=True)
+    sub_dash.write_text("<!DOCTYPE html><html><body>leader-op18-060</body></html>", encoding="utf-8")
+    (multi_run / "multi_leader_config.json").write_text(
+        json.dumps({"leaders": ["OP18-060"], "format_name": "standard"}),
+        encoding="utf-8",
+    )
+
+    c_ld, ld_body, _ = _http_get(f"{base}/api/runs/demo_multi_run/leaders/OP18-060/reports/dashboard.html")
+    assert c_ld == 200 and "leader-op18-060" in ld_body
+
+    for bad_path in (
+        "/api/runs/demo_multi_run/leaders/..%2F..%2Fetc/reports/dashboard.html",
+        "/api/runs/demo_multi_run/leaders/--bad/reports/dashboard.html",
+        "/api/runs/..%2Fetc/leaders/OP18-060/reports/dashboard.html",
+    ):
+        c_bad, _, _ = _http_get(f"{base}{bad_path}")
+        assert c_bad == 400, f"Expected 400 for {bad_path}, got {c_bad}"
+
+    # list_runs_payload includes multi_leader_config.json-only runs
+    _, raw_list2, _ = _http_get(f"{base}/api/runs/list")
+    runs_after = json.loads(raw_list2)["runs"]
+    multi_entry = next((r for r in runs_after if r["run_name"] == "demo_multi_run"), None)
+    assert multi_entry is not None and multi_entry["mode"] == "multi"
+
+
+def test_track5_run_start_validation_and_mutual_exclusion(tmp_path: Path, monkeypatch):
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True)
+    prior = runs_dir / "prior_op09"
+    prior.mkdir()
+    (prior / "run_config.json").write_text(json.dumps({"leader": "OP09-042"}), encoding="utf-8")
+
+    server = create_ui_server(
+        ARTIFACTS,
+        runs_dir,
+        host="127.0.0.1",
+        port=0,
+        run_cmd_factory=lambda _p: [sys.executable, "-u", "-c", "import time; time.sleep(10)"],
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        bad_payloads = [
+            {"run_name": "bad_constraints", "mode": "single", "leader": "OP18-060", "constraints": ["not-dict"]},
+            {"run_name": "bad_nan", "mode": "single", "leader": "OP18-060", "minimax_alpha": "nan"},
+            {"run_name": "bad_inf", "mode": "single", "leader": "OP18-060", "mirror_weight": "inf"},
+            {"run_name": "bad_flag_leader", "mode": "single", "leader": "--foo"},
+            {"run_name": "bad_flag_set", "mode": "single", "leader": "OP18-060", "constraints": {"allowed_sets": ["--evil"]}},
+            {"run_name": "bad_flag_card", "mode": "single", "leader": "OP18-060", "constraints": {"banned_cards": ["--evil"]}},
+            {"run_name": "bad_device", "mode": "single", "leader": "OP18-060", "device": "cpu;rm"},
+            {"run_name": "cross_leader", "mode": "single", "leader": "OP18-060", "resume_from_run": "prior_op09"},
+            {"run_name": "multi_resume", "mode": "multi", "leaders": ["OP18-060"], "resume_from_run": "prior_op09"},
+            {"run_name": "prior_op09", "mode": "single", "leader": "OP09-042", "resume_from_run": "prior_op09"},
+        ]
+        for payload in bad_payloads:
+            code, res = _http_post(f"{base}/api/runs/start", payload)
+            assert code == 400 and "error" in res, f"Expected 400 for {payload}, got {code}: {res}"
+            if payload["run_name"] != "prior_op09":
+                assert not (runs_dir / payload["run_name"]).exists()
+
+        # Upstream sync running -> POST /api/runs/start returns 409
+        gate = threading.Event()
+
+        def _slow_sync(_art, _repo, *, target_sha=None, target_model_release=None):
+            gate.wait(timeout=3.0)
+            return {"ok": True, "stage": "complete", "rolled_back": False}
+
+        monkeypatch.setattr("optcg_opt.ui_server.safe_sync_upstream", _slow_sync)
+        c_sync, _ = _http_post(f"{base}/api/upstream/sync", {})
+        assert c_sync == 202
+        c_run_blocked, _ = _http_post(
+            f"{base}/api/runs/start",
+            {"run_name": "blocked_by_sync", "mode": "single", "leader": "OP18-060"},
+        )
+        assert c_run_blocked == 409
+        gate.set()
+        for _ in range(40):
+            _, raw_ss, _ = _http_get(f"{base}/api/upstream/sync-status")
+            if json.loads(raw_ss)["status"] in ("succeeded", "failed"):
+                break
+            time.sleep(0.05)
+
+        # Optimization run active -> POST /api/upstream/sync returns 409
+        c_run, _ = _http_post(
+            f"{base}/api/runs/start",
+            {"run_name": "active_blocks_sync", "mode": "single", "leader": "OP18-060"},
+        )
+        assert c_run == 202
+        try:
+            c_sync_blocked, _ = _http_post(f"{base}/api/upstream/sync", {})
+            assert c_sync_blocked == 409
+        finally:
+            _http_post(f"{base}/api/runs/stop", {})
+    finally:
+        server.ui_context.run_manager.stop()  # type: ignore[attr-defined]
+        server.shutdown()
+        server.server_close()
+
+
+def test_track5_nonfinite_summary_and_unicode_max_set_and_reload_artifacts(ui_url, tmp_path: Path):
+    import shutil
+
+    from optcg_opt.ui_server import RunManager, UIContext
+
+    base, runs_dir = ui_url
+
+    # Literal Infinity in summary.json z_score must serialize cleanly to null (no 500)
+    inf_run = runs_dir / "inf_summary_run"
+    (inf_run / "reports").mkdir(parents=True)
+    (inf_run / "reports" / "summary.json").write_text(
+        '{"leader":"OP18-060","validation":{"vs_human_paired":{"delta_wr":0.2,"z_score":Infinity,"n_pairs":10}}}',
+        encoding="utf-8",
+    )
+    c_inf, raw_inf, _ = _http_get(f"{base}/api/runs/inf_summary_run/summary")
+    assert c_inf == 200
+    parsed_inf = json.loads(raw_inf)
+    assert parsed_inf["summary"]["validation"]["vs_human_paired"]["z_score"] is None
+
+    # Unicode superscript digit in max_set_number must never 500
+    c_sup, _, _ = _http_get(f"{base}/api/pool?leader=OP18-060&max_set_number=%C2%B2")
+    assert c_sup in (200, 400)
+
+    # Validate format check on validate-deck
+    c_fmt, _ = _http_post(f"{base}/api/validate-deck", {"leader": "OP18-060", "format": "bogus", "cards": {}})
+    assert c_fmt == 400
+
+    # UIContext.reload_artifacts() refreshes model_release & models_dir from manifest.json
+    art_dir = tmp_path / "artifacts"
+    (art_dir / "models" / "model-v74-ppo").mkdir(parents=True)
+    (art_dir / "models" / "model-v75-ppo").mkdir(parents=True)
+    shutil.copy2(ARTIFACTS / "legality-catalog.json", art_dir / "legality-catalog.json")
+    (art_dir / "models" / "model-v74-ppo" / "scorer-model.json").write_text("{}", encoding="utf-8")
+    (art_dir / "models" / "model-v75-ppo" / "scorer-model.json").write_text("{}", encoding="utf-8")
+    (art_dir / "manifest.json").write_text(json.dumps({"modelRelease": "model-v74-ppo"}), encoding="utf-8")
+
+    ctx = UIContext(art_dir, tmp_path / "ctx_runs")
+    assert ctx.model_release == "model-v74-ppo"
+    assert ctx.models_dir == art_dir.resolve() / "models" / "model-v74-ppo"
+
+    (art_dir / "manifest.json").write_text(json.dumps({"modelRelease": "model-v75-ppo"}), encoding="utf-8")
+    ctx.reload_artifacts()
+    assert ctx.model_release == "model-v75-ppo"
+    assert ctx.models_dir == art_dir.resolve() / "models" / "model-v75-ppo"
+
+    # RunManager._inspect_checkpoints numeric cycle sort & multi_rounds done check
+    rm = RunManager(ARTIFACTS, runs_dir)
+    ckpt_sort = runs_dir / "cycle_sort_run" / "checkpoints"
+    ckpt_sort.mkdir(parents=True)
+    (ckpt_sort / "stage3_ga_c2.json").write_text(
+        json.dumps({"best_deck": {"leader": "OP18-060", "cards": {"OP18-093": 1}}, "history": [{"gen": 2}]}),
+        encoding="utf-8",
+    )
+    (ckpt_sort / "stage3_ga_c10.json").write_text(
+        json.dumps({"best_deck": {"leader": "OP18-060", "cards": {"OP18-093": 10}}, "history": [{"gen": 10}]}),
+        encoding="utf-8",
+    )
+    _, hist, live = rm._inspect_checkpoints(str(runs_dir / "cycle_sort_run"))
+    assert [h["gen"] for h in hist] == [2, 10]
+    assert live is not None and live["leading_deck"]["cards"] == {"OP18-093": 10}
+
+    multi_prog = runs_dir / "multi_prog_run"
+    multi_prog.mkdir()
+    (multi_prog / "multi_state.json").write_text(
+        json.dumps({"completed_rounds": 1, "total_rounds": 3}),
+        encoding="utf-8",
+    )
+    stages_multi, _, _ = rm._inspect_checkpoints(str(multi_prog))
+    r_stage = next(sg for sg in stages_multi if sg["id"] == "multi_rounds")
+    assert r_stage["done"] is False and r_stage["active"] is True
+    assert "(1/3)" in r_stage["label"]
+

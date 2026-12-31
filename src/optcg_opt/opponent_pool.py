@@ -144,18 +144,6 @@ def select_leader_variants(
     }
 
 
-def _matches_catalog_deck_id(opp_id: str, leader_id: str, entries: list[dict[str, Any]]) -> bool:
-    if not entries:
-        return False
-    oid = opp_id.strip().upper()
-    lid = leader_id.strip().upper()
-    for entry in entries:
-        eid = str(entry.get("id") or "").strip().upper()
-        if eid and (oid == eid or oid.startswith(f"{eid}:") or eid.startswith(f"{oid}#")):
-            return True
-    return oid.startswith(f"{lid}#")
-
-
 def _copy_meta_opponent(
     opp: MetaOpponent,
     *,
@@ -250,7 +238,7 @@ def enrich_meta_opponents_with_variants(
             )
             continue
 
-        if opp.cards is not None and not _matches_catalog_deck_id(opp.id, lid, entries):
+        if opp.cards is not None:
             single = _normalize_counts(opp.cards)
             label = opp.name or opp.id
             enriched.append(

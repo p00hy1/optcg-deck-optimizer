@@ -34,7 +34,7 @@ cells.append(
 找出任意標準（Standard）或擴展（Extra）賽制領航（預設驗證：**聖軍子 Saint Gunko `OP18-060`**）在主流 Meta 環境中的最高勝率 50 張構築，亦支援**多領航動態 Meta 共演化**：
 
 - **底層引擎**：MIT 開源 [`daavoo/open-optcg`](https://github.com/daavoo/open-optcg)（原生多執行緒 Rust 規則引擎，支援動態 50 張自訂牌表）
-- **AI 駕駛與進階搜尋**：`model-v74-ppo` 移植至 **PyTorch CUDA**（100% 動作一致性驗證）＋ **`hybrid_bandit`（UCB1 篩選 / MAP-Elites / 特性套牌突變）** ＋ **`minimax_blend` 目標** ＋ **兩階段 PPO/LoRA 共演化**
+- **AI 駕駛與進階搜尋**：`model-v74-ppo` 移植至 **PyTorch CUDA**（100% 動作一致性驗證）＋ **`hybrid_bandit`（UCB1 篩選 / MAP-Elites / 特性套牌突變）** ＋ **`robust_core` 目標** ＋ **兩階段 PPO/LoRA 共演化**
 - **離線互動報表**：自動產出零 CDN、可直接下載分享的 `dashboard.html`（單領航）或 `multi_leader_dashboard.html`（多領航排行榜 + 交叉對戰熱力圖）
 - **Google Drive 快取與斷點續跑**：首次編譯 Rust 後自動快取至 Drive，後續開機 30 秒內即可續跑！
 
@@ -112,21 +112,50 @@ print("Imported optcg_opt from:", optcg_opt.__file__)"""
 cells.append(
     nbf.v4.new_code_cell(
         """#@title 3. 建立 / 讀取快取的 Rust 規則引擎與 model-v74-ppo 模型
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
-MANIFEST_PATH = os.path.join(CACHE_DIR, "manifest.json")
-if not os.path.isfile(MANIFEST_PATH):
-    print("首次執行：安裝 Rust + Node/pnpm 並編譯原生引擎（完成後會快取至 Google Drive）...")
+_cargo_bin = os.path.expanduser("~/.cargo/bin")
+if os.path.isdir(_cargo_bin):
+    _path_parts = os.environ.get("PATH", "").split(os.pathsep) if os.environ.get("PATH") else []
+    if _cargo_bin not in _path_parts:
+        os.environ["PATH"] = os.pathsep.join([_cargo_bin, *_path_parts])
+
+_setup_path = os.path.join(REPO_DIR, "scripts", "setup_engine.py")
+_spec = importlib.util.spec_from_file_location("setup_engine", _setup_path)
+if _spec is None or _spec.loader is None:
+    raise RuntimeError(f"無法載入 setup_engine.py：{_setup_path}")
+setup_engine = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(setup_engine)
+
+_expected_meta = {
+    "pinnedSha": setup_engine.PINNED_SHA,
+    "patchSha256": setup_engine.sha256_file(setup_engine.PATCH_PATH),
+    "compactAssetsScriptSha256": setup_engine.sha256_file(setup_engine.COMPACT_ASSETS_SCRIPT),
+    "catalogScriptSha256": setup_engine.sha256_file(setup_engine.CATALOG_SCRIPT),
+    "modelRelease": setup_engine.MODEL_RELEASE_TAG,
+}
+_cache_path = Path(CACHE_DIR)
+_cache_valid = (
+    setup_engine.is_cache_valid(_cache_path, _expected_meta)
+    or setup_engine.is_synced_cache_valid(_cache_path, _expected_meta)
+)
+if not _cache_valid:
+    print("快取尚未建立或版本不符：安裝 Rust + Node/pnpm 並編譯原生引擎（完成後會快取至 Google Drive）...")
     if shutil.which("cargo") is None:
         subprocess.run(
             "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y",
             shell=True,
             check=True,
         )
-    os.environ["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + os.environ["PATH"]
+    if os.path.isdir(_cargo_bin):
+        _path_parts = os.environ.get("PATH", "").split(os.pathsep) if os.environ.get("PATH") else []
+        if _cargo_bin not in _path_parts:
+            os.environ["PATH"] = os.pathsep.join([_cargo_bin, *_path_parts])
 
     if shutil.which("node") is None:
         subprocess.run(
@@ -137,12 +166,12 @@ if not os.path.isfile(MANIFEST_PATH):
     if shutil.which("pnpm") is None:
         subprocess.run(["npm", "install", "-g", "pnpm"], check=True)
 else:
-    print("偵測到 Google Drive 快取，直接沿用已編譯引擎與模型！")
+    print("偵測到有效的 Google Drive 快取，直接沿用已編譯引擎與模型！")
 
 subprocess.run(
     [
         sys.executable,
-        os.path.join(REPO_DIR, "scripts", "setup_engine.py"),
+        _setup_path,
         "--cache-dir",
         CACHE_DIR,
     ],
@@ -173,6 +202,24 @@ if OPEN_WEB_UI:
         )
     if _src_dir not in sys.path:
         sys.path.insert(0, _src_dir)
+    _prev_ui_mod = sys.modules.get("optcg_opt.ui_server")
+    if _prev_ui_mod is not None:
+        _prev_srv = getattr(_prev_ui_mod, "_ACTIVE_COLAB_SERVER", None)
+        if _prev_srv is not None:
+            try:
+                _prev_ctx = getattr(_prev_srv, "ui_context", None)
+                if _prev_ctx is not None:
+                    if _prev_ctx.upstream_sync.status().get("status") == "running":
+                        print("WARNING: 上游安全同步仍在背景執行中，重啟 Web UI 可能中斷狀態輪詢。")
+                    _prev_ctx.run_manager.stop()
+                _prev_srv.shutdown()
+                _prev_srv.server_close()
+            except Exception:
+                pass
+    for _mod_name in list(sys.modules):
+        if _mod_name == "optcg_opt" or _mod_name.startswith("optcg_opt."):
+            sys.modules.pop(_mod_name, None)
+    sys.modules.pop("setup_engine", None)
     importlib.invalidate_caches()
 
     _drive_root = globals().get("DRIVE_ROOT", "/content/drive/MyDrive/optcg_deck_optimizer")
@@ -201,6 +248,8 @@ cells.append(
         """#@title 4. 搜尋設定（單/多領航、賽制、目標函數、搜尋模式與選配護欄）
 import json
 import os
+import re
+import time
 
 MODE = "single" #@param ["single", "multi"]
 LEADER_ID = "OP18-060" #@param {type:"string"}
@@ -209,15 +258,15 @@ DYNAMIC_META_ROUNDS = 1 #@param {type:"integer"}
 
 PRESET = "standard" #@param ["quick", "standard", "deep"]
 FORMAT = "standard" #@param ["standard", "extra"]
-OBJECTIVE = "weighted" #@param ["weighted", "minimax_blend"]
+OBJECTIVE = "robust_core" #@param ["robust_core", "weighted", "minimax_blend"]
 MINIMAX_ALPHA = 0.25 #@param {type:"slider", min:0.0, max:1.0, step:0.05}
 SEARCH_MODE = "hybrid_bandit" #@param ["hybrid_bandit", "classic"]
 
 INCLUDE_MIRROR = True #@param {type:"boolean"}
 MIRROR_WEIGHT = 0.12 #@param {type:"slider", min:0.0, max:0.35, step:0.01}
 SEED = 42 #@param {type:"integer"}
-RUN_NAME = "op18_060_standard_v1" #@param {type:"string"}
-BATCH_SIZE = 256 #@param {type:"integer"}
+RUN_NAME = "" #@param {type:"string"}
+BATCH_SIZE = 512 #@param {type:"integer"}
 
 # Optional guardrails (leave empty / 0 for default format legality)
 LOCKED_CARDS = "" #@param {type:"string"}
@@ -226,9 +275,23 @@ ALLOWED_SETS = "" #@param {type:"string"}
 MAX_SET_NUMBER = 0 #@param {type:"integer"}
 MIN_2K_COUNTERS = 0 #@param {type:"integer"}
 MAX_NON_COUNTERS = 0 #@param {type:"integer"}
+MAX_UNIQUE_CARDS = 0 #@param {type:"integer"}
+MIN_COPIES_PER_CARD = 0 #@param {type:"integer"}
+USE_COMPILE = False #@param {type:"boolean"}
+RESUME_FROM_RUN = "" #@param {type:"string"}
+RERUN_SCREENING = False #@param {type:"boolean"}
+COUNTER_ADAPT_TOP_K = 0 #@param {type:"integer"}
 
 # Optional custom Meta weights JSON (leave empty to auto-select meta_standard.yaml or meta_extra.yaml)
 CUSTOM_META_JSON = "" #@param {type:"string"}
+
+if not RUN_NAME.strip() or RUN_NAME.strip().lower() == "auto":
+    _tag = "multi" if MODE == "multi" else LEADER_ID.strip().lower().replace("-", "_")
+    RUN_NAME = f"{_tag}_{PRESET}_{time.strftime('%Y%m%d_%H%M%S')}"
+RUN_NAME = re.sub(r"[^A-Za-z0-9._-]+", "_", RUN_NAME.strip())
+RUN_NAME = re.sub(r"\\.{2,}", "_", RUN_NAME).strip("._-")[:80]
+if not RUN_NAME:
+    RUN_NAME = f"run_{time.strftime('%Y%m%d_%H%M%S')}"
 
 WORK_DIR = os.path.join(DRIVE_ROOT, "runs", RUN_NAME)
 os.makedirs(WORK_DIR, exist_ok=True)
@@ -237,6 +300,8 @@ DEFAULT_META_FILE = "meta_extra.yaml" if FORMAT == "extra" else "meta_standard.y
 META_CONFIG_PATH = os.path.join(REPO_DIR, "configs", DEFAULT_META_FILE)
 if CUSTOM_META_JSON.strip():
     custom_meta = json.loads(CUSTOM_META_JSON)
+    if isinstance(custom_meta, list):
+        custom_meta = {"opponents": custom_meta}
     META_CONFIG_PATH = os.path.join(WORK_DIR, "custom_meta.yaml")
     import yaml
     with open(META_CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -256,12 +321,14 @@ print("Work dir (auto-checkpoints):", WORK_DIR)"""
 cells.append(
     nbf.v4.new_code_cell(
         """#@title 5. 啟動 / 自動斷點續跑 共演化構築搜尋
+import os
 import subprocess
 import sys
 
 if MODE == "multi":
     cmd = [
         sys.executable,
+        "-u",
         "-m",
         "optcg_opt.cli",
         "run-multi",
@@ -273,6 +340,7 @@ if MODE == "multi":
 else:
     cmd = [
         sys.executable,
+        "-u",
         "-m",
         "optcg_opt.cli",
         "run",
@@ -320,9 +388,53 @@ if MIN_2K_COUNTERS > 0:
     cmd += ["--min-2k-counters", str(MIN_2K_COUNTERS)]
 if MAX_NON_COUNTERS > 0:
     cmd += ["--max-non-counters", str(MAX_NON_COUNTERS)]
+if MAX_UNIQUE_CARDS > 0:
+    cmd += ["--max-unique-cards", str(MAX_UNIQUE_CARDS)]
+if MIN_COPIES_PER_CARD > 0:
+    cmd += ["--min-copies-per-card", str(MIN_COPIES_PER_CARD)]
+if USE_COMPILE:
+    cmd.append("--use-compile")
+if RESUME_FROM_RUN.strip():
+    _rf = RESUME_FROM_RUN.strip()
+    _resume_path = _rf if os.path.isabs(_rf) else os.path.join(DRIVE_ROOT, "runs", _rf)
+    cmd += ["--resume-from", _resume_path]
+if RERUN_SCREENING:
+    cmd.append("--rerun-screening")
+if COUNTER_ADAPT_TOP_K > 0:
+    cmd += ["--counter-adapt-top-k", str(COUNTER_ADAPT_TOP_K)]
 
-print("Running:", " ".join(cmd))
-subprocess.run(cmd, check=True)"""
+_env = dict(os.environ)
+_env["PYTHONUNBUFFERED"] = "1"
+_src_dir = os.path.join(REPO_DIR, "src")
+_pp = [p for p in _env.get("PYTHONPATH", "").split(os.pathsep) if p]
+if _src_dir not in _pp:
+    _env["PYTHONPATH"] = os.pathsep.join([_src_dir, *_pp])
+
+print("Running:", " ".join(cmd), flush=True)
+_proc = subprocess.Popen(
+    cmd,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    bufsize=1,
+    env=_env,
+)
+try:
+    assert _proc.stdout is not None
+    for _line in _proc.stdout:
+        print(_line, end="", flush=True)
+except KeyboardInterrupt:
+    print("\\n[interrupt] Stopping subprocess cleanly...", flush=True)
+    _proc.terminate()
+    try:
+        _proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _proc.kill()
+        _proc.wait(timeout=2)
+    raise
+_rc = _proc.wait()
+if _rc != 0:
+    raise subprocess.CalledProcessError(_rc, cmd)"""
     )
 )
 
@@ -395,8 +507,11 @@ else:
 
     replays_dir = os.path.join(REPORTS_DIR, "replays")
     print("\\n=== 代表性對局回放檔（可拖入 https://daavoo.github.io/open-optcg/#replay 重播）===")
-    for fn in sorted(os.listdir(replays_dir)):
-        print(" ", os.path.join(replays_dir, fn))
+    if os.path.isdir(replays_dir):
+        for fn in sorted(os.listdir(replays_dir)):
+            print(" ", os.path.join(replays_dir, fn))
+    else:
+        print("  （無回放檔案）")
     print("Interactive offline dashboard saved at:", dash_path)
 
 if os.path.isfile(dash_path) and PREVIEW_INLINE_DASHBOARD:

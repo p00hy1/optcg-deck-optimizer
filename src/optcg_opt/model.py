@@ -98,6 +98,7 @@ def autocast_bfloat16_enabled(device: torch.device, use_amp: bool) -> bool:
 
 
 _COMPILE_WARNING_EMITTED = False
+_COMPILE_FALLBACK_WARNING_EMITTED = False
 
 
 def maybe_compile_model(
@@ -111,7 +112,7 @@ def maybe_compile_model(
     if not use_compile or device.type != "cuda" or not hasattr(torch, "compile"):
         return model
     try:
-        compiled = torch.compile(model, mode="reduce-overhead", dynamic=True)
+        compiled = torch.compile(model, mode="default", dynamic=True)
         # Ensure attribute lookups used by score_decisions_batch remain accessible.
         _ = (compiled.globs, compiled.card_nums, compiled.opts)
         return compiled  # type: ignore[return-value]
@@ -380,7 +381,7 @@ class CompactScorerPyTorch(nn.Module):
         opt_card_vec = self._card(oi[..., 4])
         searched_card_vec = self._card(oi[..., 5])
 
-        zones_idx = torch.clamp(ci[..., 1], min=0).long()
+        zones_idx = torch.clamp(ci[..., 1], min=0, max=max(0, self.zones - 1)).long()
         cards = card_vec + self.zone(zones_idx) + self.card_num(batch["card_num"])
         B = cards.shape[0]
 
@@ -395,8 +396,15 @@ class CompactScorerPyTorch(nn.Module):
             else:
                 leader_cond = my_leader
 
+        max_card_idx = max(0, cards.shape[1] - 1)
+
         def pointed(ptr: torch.Tensor) -> torch.Tensor:
-            idx = torch.clamp(ptr, min=0).long().unsqueeze(-1).expand(-1, -1, cards.shape[-1])
+            idx = (
+                torch.clamp(ptr, min=0, max=max_card_idx)
+                .long()
+                .unsqueeze(-1)
+                .expand(-1, -1, cards.shape[-1])
+            )
             gathered = torch.gather(cards, dim=1, index=idx)
             return gathered * (ptr >= 0).unsqueeze(-1).to(cards.dtype)
 
@@ -425,8 +433,8 @@ class CompactScorerPyTorch(nn.Module):
             has_v9_searched = ((oi[..., 5] >= 0) & (~is_v10_searched)).unsqueeze(-1).to(cards.dtype)
             has_v10_searched = is_v10_searched.unsqueeze(-1).to(cards.dtype)
             options = (
-                self._modules["type"](torch.clamp(t, min=0).long())
-                + self.kind(torch.clamp(knd, min=0).long())
+                self._modules["type"](torch.clamp(t, min=0, max=TYPES - 1).long())
+                + self.kind(torch.clamp(knd, min=0, max=max(0, self.kinds - 1)).long())
                 + self.option_num(batch["option_num"])
                 + self.ptr1(pointed(p1_v9))
                 + self.ptr2(pointed(p2_v9))
@@ -439,8 +447,8 @@ class CompactScorerPyTorch(nn.Module):
         else:
             has_searched = (oi[..., 5] >= 0).unsqueeze(-1).to(cards.dtype)
             options = (
-                self._modules["type"](torch.clamp(t, min=0).long())
-                + self.kind(torch.clamp(knd, min=0).long())
+                self._modules["type"](torch.clamp(t, min=0, max=TYPES - 1).long())
+                + self.kind(torch.clamp(knd, min=0, max=max(0, self.kinds - 1)).long())
                 + self.option_num(batch["option_num"])
                 + self.ptr1(pointed(oi[..., 2]))
                 + self.ptr2(pointed(oi[..., 3]))
@@ -463,7 +471,12 @@ class CompactScorerPyTorch(nn.Module):
 
         if self.pooled and "sequence" in batch:
             sequence = batch["sequence"]
-            seq_idx = torch.clamp(sequence, min=0).long().unsqueeze(-1).expand(-1, -1, cards.shape[-1])
+            seq_idx = (
+                torch.clamp(sequence, min=0, max=max_card_idx)
+                .long()
+                .unsqueeze(-1)
+                .expand(-1, -1, cards.shape[-1])
+            )
             tokens = torch.gather(cards, dim=1, index=seq_idx)
             card_keep = sequence >= 0
         else:
@@ -885,6 +898,7 @@ def score_decisions_batch(
     use_amp: bool | None = None,
 ) -> tuple[list[np.ndarray], np.ndarray]:
     """Run batched forward pass returning per-decision probability arrays and value estimates."""
+    global _COMPILE_FALLBACK_WARNING_EMITTED
     if not decisions:
         return [], np.empty((0,), dtype=np.float32)
 
@@ -906,6 +920,15 @@ def score_decisions_batch(
     probs_out: list[np.ndarray] = [np.empty((0,), dtype=np.float32)] * len(decisions)
     values_out = np.zeros((len(decisions),), dtype=np.float32)
 
+    def _run_forward(
+        active: CompactScorerPyTorch, batch_tensors: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if amp_enabled:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                return active(batch_tensors)
+        return active(batch_tensors)
+
+    active_model = model
     was_training = model.training
     model.eval()
     try:
@@ -916,16 +939,26 @@ def score_decisions_batch(
                 batch = collate_decisions(
                     sub,
                     device=device,
-                    expected_globs=model.globs,
-                    expected_card_nums=model.card_nums,
-                    expected_opts=model.opts,
+                    expected_globs=active_model.globs,
+                    expected_card_nums=active_model.card_nums,
+                    expected_opts=active_model.opts,
                     play_payoff=meta.play_payoff,
                 )
-                if amp_enabled:
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        logits, values = model(batch)
-                else:
-                    logits, values = model(batch)
+                try:
+                    logits, values = _run_forward(active_model, batch)
+                except (RuntimeError, TypeError, ValueError, OSError) as exc:
+                    orig_mod = getattr(active_model, "_orig_mod", None)
+                    if orig_mod is None:
+                        raise
+                    if not _COMPILE_FALLBACK_WARNING_EMITTED:
+                        _COMPILE_FALLBACK_WARNING_EMITTED = True
+                        print(
+                            f"[model] compiled forward failed ({exc}); "
+                            "falling back to eager _orig_mod.",
+                            flush=True,
+                        )
+                    active_model = orig_mod
+                    logits, values = _run_forward(active_model, batch)
                 probs_t = F.softmax(logits.float(), dim=-1).cpu().numpy()
                 vals_np = values.float().cpu().numpy()
                 for row, orig_idx in enumerate(idxs):

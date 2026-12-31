@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 from dataclasses import asdict
 from pathlib import Path
@@ -17,12 +18,12 @@ from .analysis import (
     merge_card_attribution,
     paired_difference,
 )
-from .config import RunConfig, build_effective_meta
+from .config import RunConfig, build_effective_meta, resolve_active_model_release
 from .env import NativeRustEnv
 from .evaluator import PairedEvaluator
 from .legality import CardCatalog, Deck, DeckValidator
 from .live_progress import LiveProgressTracker
-from .model import load_compact_pack, resolve_device
+from .model import load_compact_pack, maybe_compile_model, resolve_device
 from .opponent_pool import enrich_meta_opponents_with_variants
 from .ppo_lora import run_counter_adaptation_stress_test, train_ppo_lora_pilot
 from .reporting import generate_all_reports
@@ -201,6 +202,35 @@ def _valid_deck_dict(raw: Any) -> dict[str, Any] | None:
     return {"leader": str(leader), "cards": {str(k): int(v) for k, v in cards.items() if int(v) > 0}}
 
 
+def _deck_key(d: dict[str, Any]) -> tuple[str, tuple[tuple[str, int], ...]]:
+    return (
+        str(d["leader"]).upper(),
+        tuple(sorted((str(k), int(v)) for k, v in d["cards"].items())),
+    )
+
+
+def _resolve_inherited_adapter(src_ckpt: Path, raw_ad: str) -> Path | None:
+    raw_path = Path(raw_ad)
+    if raw_path.is_file():
+        return raw_path
+    inh = src_ckpt / "inherited_adapter.json"
+    if inh.is_file():
+        return inh
+    cycle_dirs: list[tuple[int, Path]] = []
+    for entry in src_ckpt.glob("ppo_c*"):
+        if not entry.is_dir():
+            continue
+        suffix = entry.name[len("ppo_c") :]
+        if suffix.isdigit():
+            cycle_dirs.append((int(suffix), entry))
+    cycle_dirs.sort(key=lambda pair: pair[0], reverse=True)
+    for _, cdir in cycle_dirs:
+        cand = cdir / raw_path.name
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _load_seed_from_run(
     src_ckpt: Path,
 ) -> tuple[
@@ -211,7 +241,7 @@ def _load_seed_from_run(
     list[dict[str, Any]],
     list[dict[str, Any]] | None,
 ]:
-    """Load seed elites and metadata from latest stage3_ga_c*, else stage1_ga, else polish."""
+    """Load seed elites and metadata from latest stage3_ga_c*, else stage1_ga, always incorporating polish.json champion."""
     s3_candidates: list[tuple[int, Path]] = []
     for p in src_ckpt.glob("stage3_ga_c*.json"):
         idx = _cycle_index_from_name(p.name)
@@ -221,6 +251,11 @@ def _load_seed_from_run(
 
     candidate_paths = [p for _, p in s3_candidates]
     candidate_paths.append(src_ckpt / "stage1_ga.json")
+
+    polish_data = _load_json_if_exists(src_ckpt / "polish.json")
+    polish_champ = (
+        _valid_deck_dict(polish_data.get("champion")) if isinstance(polish_data, dict) else None
+    )
 
     for path in candidate_paths:
         data = _load_json_if_exists(path)
@@ -237,6 +272,18 @@ def _load_seed_from_run(
         if best_deck is None and elites:
             best_deck = elites[0]
         if elites:
+            if polish_champ is not None and (
+                best_deck is None or _deck_key(polish_champ) != _deck_key(best_deck)
+            ):
+                deduped = [polish_champ]
+                seen = {_deck_key(polish_champ)}
+                for d in elites:
+                    k = _deck_key(d)
+                    if k not in seen:
+                        seen.add(k)
+                        deduped.append(d)
+                elites = deduped
+                best_deck = polish_champ
             best_wr = float(data.get("best_wr", -1.0))
             best_score = float(data.get("best_score", best_wr))
             history = list(data.get("history") or [])
@@ -247,11 +294,8 @@ def _load_seed_from_run(
             )
             return elites, best_deck, best_wr, best_score, history, best_pm
 
-    polish_data = _load_json_if_exists(src_ckpt / "polish.json")
-    if isinstance(polish_data, dict):
-        champ = _valid_deck_dict(polish_data.get("champion"))
-        if champ is not None:
-            return [champ], champ, -1.0, -1.0, [], None
+    if polish_champ is not None:
+        return [polish_champ], polish_champ, -1.0, -1.0, [], None
 
     return [], None, -1.0, -1.0, [], None
 
@@ -300,8 +344,11 @@ class CoEvolutionOrchestrator:
                 blind_k=cfg.blind_variants_per_opp,
             )
         self.device = resolve_device(cfg.device)
-        self.base_pack_path = self.artifacts_dir / "models" / cfg.model_release / "scorer-model.json"
-        self.adapters_dir = self.artifacts_dir / "models" / cfg.model_release
+        self.model_release = resolve_active_model_release(self.artifacts_dir, cfg.model_release)
+        self.base_pack_path = (
+            self.artifacts_dir / "models" / self.model_release / "scorer-model.json"
+        )
+        self.adapters_dir = self.artifacts_dir / "models" / self.model_release
         cfg.save(self.work_dir / "run_config.json")
 
     def _current_pilot_adapter(self, promoted_path: str | None) -> Path | None:
@@ -334,72 +381,180 @@ class CoEvolutionOrchestrator:
         inherited_initial_decks: list[Deck] | None = None
         if (
             self.cfg.resume_from is not None
-            and Path(self.cfg.resume_from).is_dir()
             and not (self.ckpt_dir / "stage1_ga.json").exists()
             and not state.get("seeded_from")
         ):
             src_root = Path(self.cfg.resume_from)
+            if not src_root.is_dir():
+                raise FileNotFoundError(f"resume_from directory does not exist: {src_root}")
             src_ckpt = src_root if src_root.name == "checkpoints" else src_root / "checkpoints"
-            if src_ckpt.is_dir():
-                src_state = _load_json_if_exists(src_ckpt / "pipeline_state.json") or _load_json_if_exists(
-                    src_ckpt / "state.json"
+            if not src_ckpt.is_dir():
+                raise FileNotFoundError(
+                    f"resume_from checkpoints directory does not exist: {src_ckpt}"
                 )
-                inherited_adapter_ok = False
-                if isinstance(src_state, dict):
-                    raw_ad = src_state.get("promoted_adapter_path")
-                    if raw_ad and Path(str(raw_ad)).is_file():
+            if (
+                src_root.resolve() == self.work_dir.resolve()
+                or src_ckpt.resolve() == self.ckpt_dir.resolve()
+            ):
+                raise ValueError(
+                    f"resume_from ({src_root}) cannot be the same directory as work_dir ({self.work_dir})."
+                )
+
+            src_state = _load_json_if_exists(src_ckpt / "pipeline_state.json") or _load_json_if_exists(
+                src_ckpt / "state.json"
+            )
+            src_run_dir = src_root.parent if src_root.name == "checkpoints" else src_root
+            src_run_cfg = _load_json_if_exists(src_run_dir / "run_config.json") or _load_json_if_exists(
+                src_root / "run_config.json"
+            )
+            src_summary = _load_json_if_exists(
+                src_run_dir / "reports" / "summary.json"
+            ) or _load_json_if_exists(src_root / "reports" / "summary.json")
+
+            src_leader: str | None = None
+            src_format: str | None = None
+            for meta_doc in (src_state, src_run_cfg, src_summary):
+                if not isinstance(meta_doc, dict):
+                    continue
+                if src_leader is None and meta_doc.get("leader"):
+                    src_leader = str(meta_doc["leader"]).strip()
+                if src_format is None and meta_doc.get("format_name"):
+                    src_format = str(meta_doc["format_name"]).strip()
+            if src_leader is not None and src_leader.upper() != self.cfg.leader.upper():
+                raise ValueError(
+                    f"Cross-leader resume_from refused: source leader {src_leader!r} != target leader {self.cfg.leader!r}."
+                )
+
+            inherited_adapter_ok = False
+            if isinstance(src_state, dict):
+                raw_ad = src_state.get("promoted_adapter_path")
+                if raw_ad:
+                    resolved_ad = _resolve_inherited_adapter(src_ckpt, str(raw_ad))
+                    if resolved_ad is not None and resolved_ad.is_file():
                         dst_ad = self.ckpt_dir / "inherited_adapter.json"
-                        _atomic_copy_file(Path(str(raw_ad)), dst_ad)
+                        _atomic_copy_file(resolved_ad, dst_ad)
                         state["promoted_adapter_path"] = str(dst_ad)
                         inherited_adapter_ok = True
 
-                (
-                    seed_elites,
-                    seed_best_deck,
-                    seed_best_wr,
-                    seed_best_score,
-                    seed_history,
-                    seed_best_pm,
-                ) = _load_seed_from_run(src_ckpt)
+            (
+                seed_elites,
+                seed_best_deck,
+                seed_best_wr,
+                seed_best_score,
+                seed_history,
+                seed_best_pm,
+            ) = _load_seed_from_run(src_ckpt)
 
-                state["seeded_from"] = str(self.cfg.resume_from)
-                atomic_write_json(state_path, state)
+            repair_rng = random.Random(self.cfg.seed + 911)
+            all_valid_unchanged = True
+            validated_elites: list[dict[str, Any]] = []
+            seen_validated: set[tuple[str, tuple[tuple[str, int], ...]]] = set()
+            validated_best: dict[str, Any] | None = None
+            best_orig_key = _deck_key(seed_best_deck) if seed_best_deck is not None else None
+            for raw_d in seed_elites:
+                if str(raw_d["leader"]).upper() != self.cfg.leader.upper():
+                    all_valid_unchanged = False
+                    continue
+                is_orig_best = best_orig_key is not None and _deck_key(raw_d) == best_orig_key
+                cand_deck = Deck(leader=self.cfg.leader, cards=dict(raw_d["cards"]))
+                if self.validator.validate(cand_deck):
+                    all_valid_unchanged = False
+                    try:
+                        cand_deck = self.validator.repair(
+                            self.cfg.leader, cand_deck.cards, repair_rng
+                        )
+                    except (ValueError, RuntimeError):
+                        continue
+                d_out = {"leader": cand_deck.leader, "cards": dict(cand_deck.cards)}
+                key_out = _deck_key(d_out)
+                if key_out not in seen_validated:
+                    seen_validated.add(key_out)
+                    validated_elites.append(d_out)
+                if is_orig_best and validated_best is None:
+                    validated_best = d_out
+            if validated_best is None and validated_elites:
+                validated_best = validated_elites[0]
+            seed_elites = validated_elites
+            seed_best_deck = validated_best
 
-                copied_screen = False
-                src_screen = src_ckpt / "stage1_screening.json"
-                if not self.cfg.rerun_screening_on_deepen and src_screen.is_file():
-                    _atomic_copy_file(src_screen, self.ckpt_dir / "stage1_screening.json")
-                    copied_screen = True
+            src_screen = src_ckpt / "stage1_screening.json"
+            src_screen_data = _load_json_if_exists(src_screen)
+            can_reuse_screening = (
+                not self.cfg.rerun_screening_on_deepen
+                and isinstance(src_screen_data, dict)
+                and isinstance(src_screen_data.get("scores"), dict)
+                and isinstance(src_screen_data.get("ranked"), list)
+                and (src_format is None or src_format == self.cfg.format_name)
+                and all_valid_unchanged
+            )
 
-                if seed_elites:
-                    if not self.cfg.rerun_screening_on_deepen and (self.ckpt_dir / "stage1_screening.json").is_file():
-                        seeded_s1: dict[str, Any] = {
-                            "stage": "stage1_ga",
-                            "completed_generations": preset.generations_stage1,
-                            "population": seed_elites,
-                            "elites": seed_elites,
-                            "best_deck": seed_best_deck or seed_elites[0],
-                            "best_wr": seed_best_wr,
-                            "best_score": seed_best_score,
-                            "best_per_matchup": seed_best_pm,
-                            "objective": self.cfg.objective,
-                            "search_mode": self.cfg.search_mode,
-                            "history": seed_history,
+            copied_screen = False
+            if can_reuse_screening:
+                _atomic_copy_file(src_screen, self.ckpt_dir / "stage1_screening.json")
+                copied_screen = True
+
+            if seed_elites:
+                if can_reuse_screening and (self.ckpt_dir / "stage1_screening.json").is_file():
+                    padded_pop = list(seed_elites)
+                    pad_rng = random.Random(self.cfg.seed + 919)
+                    while len(padded_pop) < preset.population_size:
+                        sampled = self.validator.sample_random_deck(self.cfg.leader, pad_rng)
+                        padded_pop.append(
+                            {"leader": sampled.leader, "cards": dict(sampled.cards)}
+                        )
+                    seeded_s1: dict[str, Any] = {
+                        "stage": "stage1_ga",
+                        "completed_generations": preset.generations_stage1,
+                        "population": padded_pop,
+                        "elites": seed_elites,
+                        "best_deck": seed_best_deck or seed_elites[0],
+                        "best_wr": seed_best_wr,
+                        "best_score": seed_best_score,
+                        "best_per_matchup": seed_best_pm,
+                        "objective": self.cfg.objective,
+                        "search_mode": self.cfg.search_mode,
+                        "history": seed_history,
+                        "seeded_from": str(self.cfg.resume_from),
+                    }
+                    atomic_write_json(self.ckpt_dir / "stage1_ga.json", seeded_s1)
+                else:
+                    atomic_write_json(
+                        self.ckpt_dir / "inherited_seeds.json",
+                        {
+                            "leader": self.cfg.leader,
                             "seeded_from": str(self.cfg.resume_from),
-                        }
-                        atomic_write_json(self.ckpt_dir / "stage1_ga.json", seeded_s1)
-                    else:
-                        inherited_initial_decks = [
-                            Deck(leader=d["leader"], cards=d["cards"]) for d in seed_elites
-                        ]
+                            "decks": seed_elites,
+                        },
+                    )
+                    inherited_initial_decks = [
+                        Deck(leader=d["leader"], cards=d["cards"]) for d in seed_elites
+                    ]
 
-                print(
-                    f"[deepen] Seeded from {self.cfg.resume_from} "
-                    f"(elites={len(seed_elites)}, copied_screening={copied_screen}, "
-                    f"inherited_adapter={inherited_adapter_ok}, "
-                    f"rerun_screening={self.cfg.rerun_screening_on_deepen})",
-                    flush=True,
-                )
+            state["seeded_from"] = str(self.cfg.resume_from)
+            atomic_write_json(state_path, state)
+
+            print(
+                f"[deepen] Seeded from {self.cfg.resume_from} "
+                f"(elites={len(seed_elites)}, copied_screening={copied_screen}, "
+                f"inherited_adapter={inherited_adapter_ok}, "
+                f"rerun_screening={self.cfg.rerun_screening_on_deepen}, "
+                f"all_valid_unchanged={all_valid_unchanged})",
+                flush=True,
+            )
+        elif (
+            state.get("seeded_from")
+            and not (self.ckpt_dir / "stage1_ga.json").exists()
+            and (self.ckpt_dir / "inherited_seeds.json").is_file()
+        ):
+            saved_seeds = _load_json_if_exists(self.ckpt_dir / "inherited_seeds.json")
+            if isinstance(saved_seeds, dict):
+                loaded_decks: list[Deck] = []
+                for raw in saved_seeds.get("decks") or []:
+                    d = _valid_deck_dict(raw)
+                    if d is not None and str(d["leader"]).upper() == self.cfg.leader.upper():
+                        loaded_decks.append(Deck(leader=self.cfg.leader, cards=d["cards"]))
+                if loaded_decks:
+                    inherited_initial_decks = loaded_decks
 
         with NativeRustEnv(
             lib_path=self.artifacts_dir / "libopen_optcg_native.so",
@@ -427,12 +582,15 @@ class CoEvolutionOrchestrator:
 
             def _load_pilot(adapter_path: Path | None):
                 if adapter_path is not None and adapter_path.is_file():
-                    return load_compact_pack(
+                    m, meta = load_compact_pack(
                         self.base_pack_path,
                         adapter_path,
                         device=self.device,
                         env_card_rows=evaluator.env_card_rows,
                     )
+                    return maybe_compile_model(
+                        m, self.device, use_compile=self.cfg.use_compile
+                    ), meta
                 return evaluator.base_model, evaluator.base_meta
 
             def _capture_live_replay(
@@ -547,7 +705,7 @@ class CoEvolutionOrchestrator:
                         _downstream_after_stage(
                             self.ckpt_dir,
                             "stage1_ga",
-                            include_cycles=(s1_done == 0),
+                            include_cycles=True,
                         ),
                     )
                     s1_total_games = _estimate_ga_games(
@@ -727,12 +885,37 @@ class CoEvolutionOrchestrator:
                         if hasattr(evaluator, "offload_specialists_to_cpu"):
                             evaluator.offload_specialists_to_cpu()
                         atomic_write_json(ppo_ckpt, ppo_data)
+                    prev_cycles = list(state.get("ppo_cycles") or [])
+                    prev_promoted = state.get("promoted_adapter_path")
+                    while len(state["ppo_cycles"]) > cycle:
+                        state["ppo_cycles"].pop()
                     if ppo_data.get("promoted") and ppo_data.get("promoted_adapter_path"):
                         state["promoted_adapter_path"] = ppo_data["promoted_adapter_path"]
-                        active_adapter = self._current_pilot_adapter(state["promoted_adapter_path"])
+                    else:
+                        recomputed: str | None = None
+                        for prev in reversed(state["ppo_cycles"]):
+                            if not isinstance(prev, dict):
+                                continue
+                            cand_ad = prev.get("promoted_adapter_path")
+                            if prev.get("promoted") and cand_ad and Path(str(cand_ad)).is_file():
+                                recomputed = str(cand_ad)
+                                break
+                        if recomputed is None:
+                            inh_ad = self.ckpt_dir / "inherited_adapter.json"
+                            if inh_ad.is_file():
+                                recomputed = str(inh_ad)
+                        state["promoted_adapter_path"] = recomputed
+                    state["ppo_cycles"].append(ppo_data)
+                    prev_active_adapter = active_adapter
+                    active_adapter = self._current_pilot_adapter(
+                        state.get("promoted_adapter_path")
+                    )
+                    if active_adapter != prev_active_adapter:
                         pilot_model, pilot_meta = _load_pilot(active_adapter)
-                    if len(state["ppo_cycles"]) <= cycle:
-                        state["ppo_cycles"].append(ppo_data)
+                    if (
+                        state["ppo_cycles"] != prev_cycles
+                        or state.get("promoted_adapter_path") != prev_promoted
+                    ):
                         atomic_write_json(state_path, state)
 
                     s3_ckpt = self.ckpt_dir / f"stage3_ga_c{cycle}.json"
@@ -1010,26 +1193,63 @@ class CoEvolutionOrchestrator:
                     )
                     train_vs_blind: dict[str, Any] | None = None
                     if has_distinct_blind:
-                        tvb_seeds = min(64, max(1, preset.heldout_seeds))
-                        print(
-                            f"[heldout] Checking train-vs-blind generalization gap ({tvb_seeds} paired seeds)...",
-                            flush=True,
-                        )
-                        tr_res = evaluator.evaluate(
-                            champion,
-                            tvb_seeds,
-                            f"heldout-final-{self.cfg.seed}",
-                            candidate_model=pilot_model,
-                            candidate_meta=pilot_meta,
-                            track_cards=False,
-                            variant_split="train",
-                        )
+                        if preset.heldout_seeds <= 64:
+                            tvb_seeds = max(1, int(preset.heldout_seeds))
+                            print(
+                                f"[heldout] Checking train-vs-blind generalization gap ({tvb_seeds} paired seeds)...",
+                                flush=True,
+                            )
+                            tr_res = evaluator.evaluate(
+                                champion,
+                                tvb_seeds,
+                                f"heldout-final-{self.cfg.seed}",
+                                candidate_model=pilot_model,
+                                candidate_meta=pilot_meta,
+                                track_cards=False,
+                                variant_split="train",
+                            )
+                            train_wr = float(tr_res.weighted_wr)
+                            blind_wr = float(champ_res.weighted_wr)
+                            train_games = int(tr_res.total_games)
+                            blind_games = int(champ_res.total_games)
+                        else:
+                            tvb_seeds = 64
+                            tvb_prefix = f"tvb-{self.cfg.seed}"
+                            print(
+                                f"[heldout] Checking train-vs-blind generalization gap ({tvb_seeds} paired seeds)...",
+                                flush=True,
+                            )
+                            tr_res = evaluator.evaluate(
+                                champion,
+                                tvb_seeds,
+                                tvb_prefix,
+                                candidate_model=pilot_model,
+                                candidate_meta=pilot_meta,
+                                track_cards=False,
+                                variant_split="train",
+                            )
+                            bl_tvb_res = evaluator.evaluate(
+                                champion,
+                                tvb_seeds,
+                                tvb_prefix,
+                                candidate_model=pilot_model,
+                                candidate_meta=pilot_meta,
+                                track_cards=False,
+                                variant_split="blind",
+                            )
+                            train_wr = float(tr_res.weighted_wr)
+                            blind_wr = float(bl_tvb_res.weighted_wr)
+                            train_games = int(tr_res.total_games)
+                            blind_games = int(bl_tvb_res.total_games)
+                        gap = float(train_wr - blind_wr)
                         train_vs_blind = {
-                            "train_wr": float(tr_res.weighted_wr),
-                            "blind_wr": float(champ_res.weighted_wr),
-                            "gap": float(tr_res.weighted_wr - champ_res.weighted_wr),
-                            "train_games": int(tr_res.total_games),
-                            "blind_games": int(champ_res.total_games),
+                            "train_wr": train_wr,
+                            "blind_wr": blind_wr,
+                            "gap": gap,
+                            "train_games": train_games,
+                            "blind_games": blind_games,
+                            "seeds": tvb_seeds,
+                            "overfit_warning": bool(gap >= 0.05),
                         }
 
                     champ_summary = _eval_summary_dict(champ_res)

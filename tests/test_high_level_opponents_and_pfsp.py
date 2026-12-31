@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from unittest.mock import patch
@@ -11,15 +12,27 @@ import pytest
 import torch
 
 import optcg_opt.model as model_mod
-from optcg_opt.config import MetaOpponent
+from optcg_opt.config import MetaOpponent, PPOLoRAConfig
 from optcg_opt.env import NativeRustEnv
-from optcg_opt.evaluator import PairedEvaluator, _resolve_variant_decks
+from optcg_opt.evaluator import (
+    EvalResult,
+    PairedEvaluator,
+    _resolve_variant_decks,
+    format_replay_jsonl,
+)
 from optcg_opt.legality import CardCatalog
-from optcg_opt.model import CompactScorerPyTorch, maybe_compile_model
+from optcg_opt.model import (
+    CompactScorerPyTorch,
+    LoadedPackMeta,
+    maybe_compile_model,
+    score_decisions_batch,
+)
+from optcg_opt.opponent_pool import enrich_meta_opponents_with_variants
 from optcg_opt.ppo_lora import (
     _sample_sharp_action,
     compute_pfsp_weights,
     run_counter_adaptation_stress_test,
+    train_ppo_lora_pilot,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -38,12 +51,22 @@ def _make_env(workers: int = 1) -> NativeRustEnv:
 
 
 def _tiny_model() -> CompactScorerPyTorch:
-    return CompactScorerPyTorch(
+    model = CompactScorerPyTorch(
         cards=8,
         d=16,
         layers=1,
         heads=2,
     )
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "bias" in name:
+                param.zero_()
+            elif "norm" in name:
+                param.fill_(1.0)
+            else:
+                param.normal_(mean=0.0, std=0.02)
+    return model
 
 
 def test_compute_pfsp_weights_prioritizes_hard_opponents_and_handles_edge_cases():
@@ -303,3 +326,335 @@ def test_run_counter_adaptation_stress_test_smoke():
         assert 0.0 <= row["after_wr"] <= 1.0
         assert math.isclose(row["delta_wr"], row["after_wr"] - row["before_wr"], abs_tol=1e-9)
         assert row["games"] == 2
+
+
+def test_enrich_meta_opponents_preserves_explicit_cards_for_catalog_id():
+    catalog = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    custom_cards = {"OP09-001": 4, "OP09-002": 4}
+    opp = MetaOpponent(
+        id="OP09-042#0",
+        name="Buggy Champion",
+        leader="OP09-042",
+        weight=0.5,
+        cards=custom_cards,
+        is_mirror=False,
+    )
+    enriched = enrich_meta_opponents_with_variants([opp], catalog, train_k=4, blind_k=3)
+    assert len(enriched) == 1
+    assert enriched[0].cards == custom_cards
+    assert enriched[0].variant_decks == [custom_cards]
+    assert enriched[0].blind_variant_decks == [custom_cards]
+    assert enriched[0].variant_labels == ["Buggy Champion"]
+    assert enriched[0].blind_variant_labels == ["Buggy Champion"]
+
+
+def test_resolve_variant_decks_blind_falls_back_to_train_variants():
+    v_train = [{"OP13-004": 4, "OP01-006": 4}, {"OP13-004": 4, "OP01-016": 4}]
+    base_cards = {"OP13-004": 4}
+
+    opp_none = MetaOpponent(
+        id="OP13-004#0",
+        name="NoBlind",
+        leader="OP13-004",
+        weight=1.0,
+        cards=base_cards,
+        variant_decks=v_train,
+        blind_variant_decks=None,
+    )
+    opp_empty = MetaOpponent(
+        id="OP13-004#1",
+        name="EmptyBlind",
+        leader="OP13-004",
+        weight=1.0,
+        cards=base_cards,
+        variant_decks=v_train,
+        blind_variant_decks=[],
+    )
+    assert _resolve_variant_decks(opp_none, "blind") == v_train
+    assert _resolve_variant_decks(opp_empty, "blind") == v_train
+
+
+def test_format_replay_jsonl_emits_simulated_variant_when_opp_cards_none():
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    cand = cat.default_community_deck("OP18-060")
+    assert cand is not None
+    variant_cards = {"OP13-004": 4, "OP01-006": 4}
+    opp = MetaOpponent(
+        id="OP13-004#0",
+        name="Sabo",
+        leader="OP13-004",
+        weight=1.0,
+        cards=None,
+        variant_decks=[variant_cards],
+    )
+    for cand_seat, opp_seat in (("p1", "p2"), ("p2", "p1")):
+        text = format_replay_jsonl(
+            cand_deck=cand,
+            opp=opp,
+            cand_seat=cand_seat,
+            seed="rep-1",
+            winner=cand_seat,
+            raw_trace={"actions": [], "rules": {}},
+            opp_cards=variant_cards,
+        )
+        header = json.loads(text.splitlines()[0])
+        assert header["config"][f"{opp_seat}CustomDeck"] == {
+            "id": opp.id,
+            "leader": opp.leader,
+            "cards": variant_cards,
+        }
+
+    # Verify evaluate_many threads job["opp_cards"] through to captured replay traces
+    with _make_env() as env:
+        ev = PairedEvaluator(
+            env,
+            cat,
+            PACK_PATH,
+            ADAPTERS_DIR,
+            [opp],
+            device=torch.device("cpu"),
+            batch_size=4,
+        )
+
+        def _fake_reset(specs):
+            return [
+                {
+                    "id": s["id"],
+                    "done": True,
+                    "truncated": False,
+                    "winner": "p1",
+                    "turn": 3,
+                    "trace": {"actions": [], "rules": {}},
+                }
+                for s in specs
+            ]
+
+        with patch.object(env, "reset", side_effect=_fake_reset):
+            res = ev.evaluate_many([cand], total_seeds=1, seed_prefix="repv", record_traces_count=1)
+        assert len(res[0].traces) == 1
+        trace = res[0].traces[0]
+        opp_seat = "p2" if trace.cand_seat == "p1" else "p1"
+        header = json.loads(trace.jsonl_text.splitlines()[0])
+        assert header["config"][f"{opp_seat}CustomDeck"]["cards"] == variant_cards
+
+
+def test_maybe_compile_model_default_mode_and_lazy_forward_fallback(capsys):
+    eager = _tiny_model()
+    captured_kwargs: dict[str, object] = {}
+
+    class _CompiledProxy(torch.nn.Module):
+        def __init__(self, mod: CompactScorerPyTorch) -> None:
+            super().__init__()
+            self._orig_mod = mod
+            self.globs = mod.globs
+            self.card_nums = mod.card_nums
+            self.opts = mod.opts
+
+        def forward(self, batch):
+            raise RuntimeError("cuda graph pointer crash")
+
+    def _fake_compile(mod, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _CompiledProxy(mod)
+
+    with patch.object(torch, "compile", side_effect=_fake_compile):
+        compiled = maybe_compile_model(eager, torch.device("cuda"), use_compile=True)
+    assert captured_kwargs.get("mode") == "default"
+    assert compiled is not eager
+
+    decision = {
+        "compact": {
+            "global": np.zeros((eager.globs,), dtype=np.float32),
+            "cards": np.zeros((1, 2 + eager.card_nums), dtype=np.float32),
+            "options": np.zeros((2, 5 + eager.opts), dtype=np.float32),
+        }
+    }
+    meta = LoadedPackMeta(cards=[], config={}, source="test", compact_version=10, play_payoff=False)
+    prev_flag = model_mod._COMPILE_FALLBACK_WARNING_EMITTED
+    model_mod._COMPILE_FALLBACK_WARNING_EMITTED = False
+    try:
+        probs1, vals1 = score_decisions_batch(
+            compiled,  # type: ignore[arg-type]
+            meta,
+            [decision, decision],
+            device=torch.device("cpu"),
+            chunk_size=1,
+            use_amp=False,
+        )
+        probs2, vals2 = score_decisions_batch(
+            compiled,  # type: ignore[arg-type]
+            meta,
+            [decision],
+            device=torch.device("cpu"),
+            chunk_size=1,
+            use_amp=False,
+        )
+        assert len(probs1) == 2 and vals1.shape == (2,)
+        assert len(probs2) == 1 and vals2.shape == (1,)
+        assert np.all(np.isfinite(probs1[0])) and np.all(np.isfinite(vals1))
+        out = capsys.readouterr().out
+        assert out.count("falling back to eager _orig_mod") == 1
+    finally:
+        model_mod._COMPILE_FALLBACK_WARNING_EMITTED = prev_flag
+
+
+def test_compact_scorer_forward_clamps_out_of_range_indices():
+    model = _tiny_model()
+    model.eval()
+    B, C, K = 2, 8, 4
+    batch = {
+        "glob": torch.zeros((B, model.globs), dtype=torch.float32),
+        "card_idx": torch.tensor([[[999, 999]] * C] * B, dtype=torch.int32),
+        "card_num": torch.zeros((B, C, model.card_nums), dtype=torch.float32),
+        "card_mask": torch.ones((B, C), dtype=torch.bool),
+        "sequence": torch.full((B, C), 999, dtype=torch.int32),
+        "option_idx": torch.tensor([[[999, 999, 999, 999, 999, 999]] * K] * B, dtype=torch.int32),
+        "option_num": torch.zeros((B, K, model.opts), dtype=torch.float32),
+        "option_mask": torch.ones((B, K), dtype=torch.bool),
+    }
+    with torch.inference_mode():
+        logits, values = model(batch)
+    assert logits.shape == (B, K)
+    assert values.shape == (B,)
+    assert torch.isfinite(logits).all()
+    assert torch.isfinite(values).all()
+
+
+def test_sample_sharp_action_sanitizes_nan_and_inf_before_argmax():
+    rng = np.random.default_rng(7)
+    assert _sample_sharp_action(
+        np.array([float("nan"), 0.2, 0.8], dtype=np.float64),
+        greedy_prob=1.0,
+        temperature=0.4,
+        rng=rng,
+    ) == 2
+    assert _sample_sharp_action(
+        np.array([float("nan"), 0.7, 0.3], dtype=np.float64),
+        greedy_prob=0.0,
+        temperature=0.0,
+        rng=rng,
+    ) == 1
+    assert _sample_sharp_action(
+        np.array([float("inf"), 0.2, 0.8], dtype=np.float64),
+        greedy_prob=1.0,
+        temperature=0.4,
+        rng=rng,
+    ) == 2
+
+
+def test_run_counter_adaptation_stress_test_without_variants_or_cards():
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    champ_deck = cat.default_community_deck("OP18-060")
+    assert champ_deck is not None
+
+    opp = MetaOpponent(
+        id="OP13-004#0",
+        name="Sabo",
+        leader="OP13-004",
+        weight=0.8,
+        cards=None,
+        variant_decks=None,
+        is_mirror=False,
+    )
+
+    with _make_env() as env:
+        ev = PairedEvaluator(
+            env,
+            cat,
+            PACK_PATH,
+            ADAPTERS_DIR,
+            [opp],
+            device=torch.device("cpu"),
+            batch_size=4,
+        )
+        # Seed cache to confirm champion_model=None isolates champion copy and offloads cache
+        cached_model, _ = ev.get_specialist("OP18-060")
+        with (
+            patch.object(ev, "offload_specialists_to_cpu", wraps=ev.offload_specialists_to_cpu) as off_mock,
+            patch("optcg_opt.ppo_lora.load_compact_pack", wraps=model_mod.load_compact_pack) as load_mock,
+        ):
+            report = run_counter_adaptation_stress_test(
+                env=env,
+                evaluator=ev,
+                champion=champ_deck,
+                champion_model=None,
+                champion_meta=None,
+                top_k=1,
+                adapt_iters=1,
+                decisions_per_iter=1,
+                eval_seeds=1,
+                seed_prefix="counter-novar",
+                rng_seed=19,
+            )
+        assert report["tested"] == 1
+        assert report["rows"][0]["opponent_id"] == "OP13-004#0"
+        assert report["rows"][0]["games"] == 2
+        assert off_mock.call_count >= 2
+        assert load_mock.call_count >= 1
+        assert cached_model is not None
+
+
+def test_train_ppo_lora_pilot_requires_nonzero_pairs_and_finishes_early_stop_progress(tmp_path: Path):
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    deck = cat.default_community_deck("OP18-060")
+    assert deck is not None
+
+    opp = MetaOpponent(
+        id="OP13-004#0",
+        name="Sabo",
+        leader="OP13-004",
+        weight=1.0,
+        cards=None,
+        is_mirror=False,
+    )
+    progress_calls: list[tuple[int, int, dict]] = []
+
+    with _make_env() as env:
+        ev = PairedEvaluator(
+            env,
+            cat,
+            PACK_PATH,
+            ADAPTERS_DIR,
+            [opp],
+            device=torch.device("cpu"),
+            batch_size=4,
+        )
+        cfg = PPOLoRAConfig(
+            iterations=6,
+            decisions_per_iter=1,
+            games_per_batch=1,
+            minibatch=1,
+            microbatch=1,
+            eval_seeds=1,
+            ppo_epochs=1,
+            early_stop_patience=1,
+        )
+        empty_eval = EvalResult(deck=deck, weighted_wr=0.0, weighted_se=0.0, ci95_low=0.0, ci95_high=0.0, total_games=0, total_truncated=0)
+        with (
+            patch(
+                "optcg_opt.ppo_lora._collect_rollout",
+                return_value=([], {"decisions": 0.0, "games_finished": 0.0, "games_truncated": 0.0, "rollout_wr": 0.0, "per_opp_wr": {}}),
+            ),
+            patch.object(ev, "evaluate_many", return_value=[empty_eval]),
+        ):
+            report = train_ppo_lora_pilot(
+                env=env,
+                evaluator=ev,
+                leader_id="OP18-060",
+                candidate_decks=[deck],
+                init_adapter_path=None,
+                out_dir=tmp_path / "ppo_guard",
+                cfg=cfg,
+                seed_prefix="guard-zero",
+                rng_seed=3,
+                on_iter=lambda done_it, total_it, entry: progress_calls.append((done_it, total_it, entry)),
+            )
+
+    assert report["pilot_pairs"] == 0
+    assert report["promoted"] is False
+    assert report["promoted_adapter_path"] is None
+    assert report["early_stopped"] is True
+    assert progress_calls[-1][0] == cfg.iterations
+    assert progress_calls[-1][1] == cfg.iterations
+    assert progress_calls[-1][2].get("early_stopped") is True
+

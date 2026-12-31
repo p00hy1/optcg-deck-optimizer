@@ -95,7 +95,12 @@ def _build_probe_deck(
         try:
             probe = validator.repair(anchor.leader, counts, rng, pool=fill_pool)
         except RuntimeError:
-            probe = validator.repair(anchor.leader, counts, rng, pool=pool)
+            try:
+                probe = validator.repair(anchor.leader, counts, rng, pool=pool)
+            except RuntimeError:
+                return None
+        if probe.fingerprint() == anchor.fingerprint():
+            return None
         return probe, True
 
     partners = validator.banned_partner_map().get(card.card_number, set())
@@ -118,7 +123,12 @@ def _build_probe_deck(
             reducible.pop(0)
         if counts[pick] <= 0:
             del counts[pick]
-    probe = validator.repair(anchor.leader, counts, rng, pool=pool)
+    try:
+        probe = validator.repair(anchor.leader, counts, rng, pool=pool)
+    except RuntimeError:
+        return None
+    if probe.fingerprint() == anchor.fingerprint():
+        return None
     return probe, False
 
 

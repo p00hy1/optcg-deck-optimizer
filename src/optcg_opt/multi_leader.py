@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from .coevolution import CoEvolutionOrchestrator, _load_json_if_exists
-from .config import MetaOpponent, MultiLeaderConfig, RunConfig, normalize_weights
+from .config import (
+    MetaOpponent,
+    MultiLeaderConfig,
+    RunConfig,
+    normalize_weights,
+    resolve_active_model_release,
+)
 from .env import NativeRustEnv
 from .evaluator import PairedEvaluator
 from .legality import CardCatalog, Deck
@@ -49,14 +55,20 @@ def _build_dynamic_meta(
         if lid in champions:
             matched_leaders.add(lid)
             champ = champions[lid]
+            champ_cards = dict(champ["champion_cards"])
+            champ_label = f"{opp.name} (AI Champ)"
             updated.append(
                 MetaOpponent(
                     id=opp.id,
-                    name=f"{opp.name} (AI Champ)",
+                    name=champ_label,
                     leader=lid,
                     weight=opp.weight,
-                    cards=dict(champ["champion_cards"]),
+                    cards=champ_cards,
                     is_mirror=False,
+                    variant_decks=[dict(champ_cards)],
+                    variant_labels=[champ_label],
+                    blind_variant_decks=[dict(champ_cards)],
+                    blind_variant_labels=[champ_label],
                 )
             )
         else:
@@ -68,6 +80,16 @@ def _build_dynamic_meta(
                     weight=opp.weight,
                     cards=dict(opp.cards) if opp.cards else None,
                     is_mirror=False,
+                    variant_decks=[dict(d) for d in opp.variant_decks]
+                    if opp.variant_decks
+                    else None,
+                    variant_labels=list(opp.variant_labels) if opp.variant_labels else None,
+                    blind_variant_decks=[dict(d) for d in opp.blind_variant_decks]
+                    if opp.blind_variant_decks
+                    else None,
+                    blind_variant_labels=list(opp.blind_variant_labels)
+                    if opp.blind_variant_labels
+                    else None,
                 )
             )
 
@@ -76,14 +98,20 @@ def _build_dynamic_meta(
             continue
         info = catalog.get_card(lid)
         display_name = info.name if info is not None else lid
+        champ_cards = dict(champions[lid]["champion_cards"])
+        champ_label = f"{display_name} ({lid} AI Champ)"
         updated.append(
             MetaOpponent(
                 id=f"CHAMP:{lid}",
-                name=f"{display_name} ({lid} AI Champ)",
+                name=champ_label,
                 leader=lid,
                 weight=mean_weight,
-                cards=dict(champions[lid]["champion_cards"]),
+                cards=champ_cards,
                 is_mirror=False,
+                variant_decks=[dict(champ_cards)],
+                variant_labels=[champ_label],
+                blind_variant_decks=[dict(champ_cards)],
+                blind_variant_labels=[champ_label],
             )
         )
 
@@ -99,6 +127,14 @@ def _serialize_meta(opps: list[MetaOpponent]) -> list[dict[str, Any]]:
             "weight": o.weight,
             "cards": dict(o.cards) if o.cards else None,
             "is_mirror": o.is_mirror,
+            "variant_decks": [dict(d) for d in o.variant_decks] if o.variant_decks else None,
+            "variant_labels": list(o.variant_labels) if o.variant_labels else None,
+            "blind_variant_decks": [dict(d) for d in o.blind_variant_decks]
+            if o.blind_variant_decks
+            else None,
+            "blind_variant_labels": list(o.blind_variant_labels)
+            if o.blind_variant_labels
+            else None,
         }
         for o in opps
     ]
@@ -113,6 +149,18 @@ def _deserialize_meta(rows: list[dict[str, Any]]) -> list[MetaOpponent]:
             weight=float(r["weight"]),
             cards=dict(r["cards"]) if r.get("cards") else None,
             is_mirror=bool(r.get("is_mirror", False)),
+            variant_decks=[dict(d) for d in r["variant_decks"]]
+            if r.get("variant_decks")
+            else None,
+            variant_labels=[str(x) for x in r["variant_labels"]]
+            if r.get("variant_labels")
+            else None,
+            blind_variant_decks=[dict(d) for d in r["blind_variant_decks"]]
+            if r.get("blind_variant_decks")
+            else None,
+            blind_variant_labels=[str(x) for x in r["blind_variant_labels"]]
+            if r.get("blind_variant_labels")
+            else None,
         )
         for r in rows
     ]
@@ -213,10 +261,11 @@ class MultiLeaderOrchestrator:
         self.artifacts_dir = Path(cfg.artifacts_dir)
         self.catalog = CardCatalog.from_json(self.artifacts_dir / "legality-catalog.json")
         self.device = resolve_device(cfg.device)
+        self.model_release = resolve_active_model_release(self.artifacts_dir, cfg.model_release)
         self.base_pack_path = (
-            self.artifacts_dir / "models" / cfg.model_release / "scorer-model.json"
+            self.artifacts_dir / "models" / self.model_release / "scorer-model.json"
         )
-        self.adapters_dir = self.artifacts_dir / "models" / cfg.model_release
+        self.adapters_dir = self.artifacts_dir / "models" / self.model_release
         cfg.save(self.work_dir / "multi_leader_config.json")
 
     def _leader_work_dir(self, leader_id: str, round_idx: int, total_rounds: int) -> Path:
@@ -248,6 +297,7 @@ class MultiLeaderOrchestrator:
                 base_opps or list(self.cfg.meta_opponents),
                 device=self.device,
                 batch_size=self.cfg.batch_size,
+                use_compile=self.cfg.use_compile,
             )
 
             def _load_champion_pilot(leader_id: str):
@@ -376,6 +426,10 @@ class MultiLeaderOrchestrator:
             round_summaries: dict[str, dict[str, Any]] = {}
             for l_idx, leader_id in enumerate(self.leaders):
                 leader_dir = self._leader_work_dir(leader_id, round_idx, total_rounds)
+                child_resume: Path | None = None
+                if self.cfg.resume_from is not None and round_idx == 0:
+                    cand = Path(self.cfg.resume_from) / "leaders" / leader_id
+                    child_resume = cand if cand.is_dir() else None
                 run_cfg = RunConfig(
                     leader=leader_id,
                     preset=self.cfg.preset,
@@ -389,11 +443,20 @@ class MultiLeaderOrchestrator:
                     batch_size=self.cfg.batch_size,
                     device=self.cfg.device,
                     constraints=self.cfg.constraints,
-                    model_release=self.cfg.model_release,
+                    model_release=self.model_release,
                     format_name=self.cfg.format_name,
                     objective=self.cfg.objective,
                     minimax_alpha=self.cfg.minimax_alpha,
                     search_mode=self.cfg.search_mode,
+                    cvar_k=self.cfg.cvar_k,
+                    consistency_penalty=self.cfg.consistency_penalty,
+                    multi_variant_opponents=self.cfg.multi_variant_opponents,
+                    train_variants_per_opp=self.cfg.train_variants_per_opp,
+                    blind_variants_per_opp=self.cfg.blind_variants_per_opp,
+                    use_compile=self.cfg.use_compile,
+                    resume_from=child_resume,
+                    rerun_screening_on_deepen=self.cfg.rerun_screening_on_deepen,
+                    counter_adapt_top_k=self.cfg.counter_adapt_top_k,
                 )
                 orch = CoEvolutionOrchestrator(run_cfg, max_screen_cards=self.max_screen_cards)
                 round_summaries[leader_id] = orch.run()

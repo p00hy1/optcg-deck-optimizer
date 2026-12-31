@@ -14,6 +14,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from .legality import CardCatalog, Deck
+from .search import sanitize_json_value
 from .web_report import generate_interactive_dashboard
 
 
@@ -91,7 +92,9 @@ def _plot_evolution_curve(
     ax.set_ylabel("Weighted Meta Win Rate (%)")
     ax.set_xlabel("Stage / Generation")
     ax.grid(True, linestyle="--", alpha=0.35)
-    ax.legend(loc="best", fontsize=8.5)
+    handles, _ = ax.get_legend_handles_labels()
+    if handles:
+        ax.legend(loc="best", fontsize=8.5)
     fig.tight_layout()
     fig.savefig(out_path)
     plt.close(fig)
@@ -507,7 +510,10 @@ def generate_all_reports(
         "attribution_rows": attribution_rows,
         "history": history,
     }
-    summary_json_path.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
+    summary_json_path.write_text(
+        json.dumps(sanitize_json_value(summary_payload), indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
 
     dashboard_path = generate_interactive_dashboard(
         summary_payload,

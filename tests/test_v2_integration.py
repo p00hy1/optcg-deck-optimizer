@@ -198,17 +198,23 @@ def test_load_seed_from_run_priority_and_adapter_inheritance(
     d_c1 = {"leader": "OP18-060", "cards": {"OP18-084": 4, "OP18-064": 4, "OP18-093": 42}}
 
     # Fallback: polish.json
-    (src_ckpt / "polish.json").write_text(json.dumps({"champion": d_pol}), encoding="utf-8")
+    polish_path = src_ckpt / "polish.json"
+    polish_path.write_text(json.dumps({"champion": d_pol}), encoding="utf-8")
     elites, best, _, _, _, _ = _load_seed_from_run(src_ckpt)
     assert elites == [d_pol] and best == d_pol
 
-    # Override with stage1_ga.json
+    # When polish.json exists alongside stage1_ga.json, polish champion is preserved first (deduplicated)
     (src_ckpt / "stage1_ga.json").write_text(
-        json.dumps({"elites": [d_s1], "best_deck": d_s1, "best_wr": 0.55, "history": [{"gen": 0}]}),
+        json.dumps({"elites": [d_s1, d_pol], "best_deck": d_s1, "best_wr": 0.55, "history": [{"gen": 0}]}),
         encoding="utf-8",
     )
     elites, best, wr, _, hist, _ = _load_seed_from_run(src_ckpt)
-    assert elites == [d_s1] and best == d_s1 and wr == 0.55 and len(hist) == 1
+    assert elites == [d_pol, d_s1] and best == d_pol and wr == 0.55 and len(hist) == 1
+
+    # Without polish.json, stage1_ga.json is used directly (d_pol stays in place, not promoted)
+    polish_path.unlink()
+    elites, best, wr, _, hist, _ = _load_seed_from_run(src_ckpt)
+    assert elites == [d_s1, d_pol] and best == d_s1 and wr == 0.55 and len(hist) == 1
 
     # Override with stage3_ga_c0 and prefer higher cycle stage3_ga_c1
     (src_ckpt / "stage3_ga_c0.json").write_text(
@@ -222,14 +228,31 @@ def test_load_seed_from_run_priority_and_adapter_inheritance(
     elites, best, wr, _, _, _ = _load_seed_from_run(src_ckpt)
     assert elites == [d_c1] and best == d_c1 and wr == 0.62
 
+    # With polish.json alongside stage3_ga_c1.json, polish champion is prepended and set as best_deck
+    polish_path.write_text(json.dumps({"champion": d_pol}), encoding="utf-8")
+    elites, best, wr, _, _, _ = _load_seed_from_run(src_ckpt)
+    assert elites == [d_pol, d_c1] and best == d_pol and wr == 0.62
+    polish_path.unlink()
+
+    # Use a real legal community deck in stage3_ga_c1 for screening-reuse seeding check
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    legal_deck = cat.default_community_deck("OP18-060")
+    assert legal_deck is not None
+    d_legal = {"leader": legal_deck.leader, "cards": dict(legal_deck.cards)}
+    (src_ckpt / "stage3_ga_c1.json").write_text(
+        json.dumps({"elites": [d_legal], "best_deck": d_legal, "best_wr": 0.62}),
+        encoding="utf-8",
+    )
+
     # Verify adapter copy path runs in CoEvolutionOrchestrator.run() without touching Rust
     fake_adapter = src_ckpt / "scorer-adapter-op18-060.json"
     fake_adapter.write_text('{"adapter":"ok"}\n', encoding="utf-8")
     (src_ckpt / "pipeline_state.json").write_text(
-        json.dumps({"promoted_adapter_path": str(fake_adapter)}), encoding="utf-8"
+        json.dumps({"leader": "OP18-060", "promoted_adapter_path": str(fake_adapter)}),
+        encoding="utf-8",
     )
     (src_ckpt / "stage1_screening.json").write_text(
-        json.dumps({"scores": {}, "ranked": [], "anchor": d_c1}), encoding="utf-8"
+        json.dumps({"scores": {}, "ranked": [], "anchor": d_legal}), encoding="utf-8"
     )
 
     class _StopAfterDeepen(RuntimeError):
@@ -261,9 +284,11 @@ def test_load_seed_from_run_priority_and_adapter_inheritance(
     assert dst_state["seeded_from"] == str(src_run)
     assert (dst_run / "checkpoints" / "stage1_screening.json").is_file()
     dst_s1 = json.loads((dst_run / "checkpoints" / "stage1_ga.json").read_text(encoding="utf-8"))
-    assert dst_s1["elites"] == [d_c1]
+    assert dst_s1["elites"] == [d_legal]
+    assert len(dst_s1["population"]) == _tiny_v2_preset().population_size
 
-    # With rerun_screening_on_deepen=True, screening and stage1_ga are NOT pre-populated
+    # With rerun_screening_on_deepen=True, screening and stage1_ga are NOT pre-populated,
+    # and inherited_seeds.json is persisted before pipeline_state.json
     dst_rerun = tmp_path / "dst_rerun"
     cfg_rerun = RunConfig(
         leader="OP18-060",
@@ -280,6 +305,106 @@ def test_load_seed_from_run_priority_and_adapter_inheritance(
     assert not (dst_rerun / "checkpoints" / "stage1_screening.json").exists()
     assert not (dst_rerun / "checkpoints" / "stage1_ga.json").exists()
     assert (dst_rerun / "checkpoints" / "inherited_adapter.json").is_file()
+    inh_seeds = json.loads((dst_rerun / "checkpoints" / "inherited_seeds.json").read_text(encoding="utf-8"))
+    assert inh_seeds["decks"] == [d_legal]
+
+
+def test_resume_from_guards_and_manifest_model_release(tmp_path: Path) -> None:
+    # 1. Missing resume_from raises FileNotFoundError
+    missing_dir = tmp_path / "does_not_exist"
+    cfg_missing = RunConfig(
+        leader="OP18-060",
+        preset=_tiny_v2_preset(),
+        work_dir=tmp_path / "dst_missing",
+        artifacts_dir=ARTIFACTS,
+        meta_opponents=_tiny_meta(),
+        resume_from=missing_dir,
+        device="cpu",
+    )
+    with pytest.raises(FileNotFoundError):
+        CoEvolutionOrchestrator(cfg_missing, max_screen_cards=3).run()
+
+    # 2. Cross-leader resume_from raises ValueError
+    other_run = tmp_path / "other_leader_run"
+    other_ckpt = other_run / "checkpoints"
+    other_ckpt.mkdir(parents=True)
+    (other_ckpt / "pipeline_state.json").write_text(
+        json.dumps({"leader": "OP13-004"}), encoding="utf-8"
+    )
+    cfg_cross = RunConfig(
+        leader="OP18-060",
+        preset=_tiny_v2_preset(),
+        work_dir=tmp_path / "dst_cross",
+        artifacts_dir=ARTIFACTS,
+        meta_opponents=_tiny_meta(),
+        resume_from=other_run,
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="Cross-leader"):
+        CoEvolutionOrchestrator(cfg_cross, max_screen_cards=3).run()
+
+    # 3. CoEvolutionOrchestrator resolves model_release from manifest.json["modelRelease"]
+    fake_art = tmp_path / "fake_artifacts"
+    (fake_art / "models" / "model-v99-ppo").mkdir(parents=True)
+    (fake_art / "models" / "model-v99-ppo" / "scorer-model.json").write_text("{}", encoding="utf-8")
+    (fake_art / "legality-catalog.json").write_bytes((ARTIFACTS / "legality-catalog.json").read_bytes())
+    (fake_art / "manifest.json").write_text(
+        json.dumps({"modelRelease": "model-v99-ppo"}), encoding="utf-8"
+    )
+    cfg_rel = RunConfig(
+        leader="OP18-060",
+        preset=_tiny_v2_preset(),
+        work_dir=tmp_path / "dst_rel",
+        artifacts_dir=fake_art,
+        meta_opponents=_tiny_meta(),
+        device="cpu",
+    )
+    orch = CoEvolutionOrchestrator(cfg_rel, max_screen_cards=3)
+    assert orch.model_release == "model-v99-ppo"
+    assert orch.base_pack_path == fake_art / "models" / "model-v99-ppo" / "scorer-model.json"
+    assert orch.adapters_dir == fake_art / "models" / "model-v99-ppo"
+
+
+def test_reporting_empty_history_emits_no_legend_warning(tmp_path: Path) -> None:
+    import warnings
+
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    deck = cat.default_community_deck("OP18-060")
+    assert deck is not None
+
+    validation = {
+        "champion": {
+            "weighted_wr": 0.5,
+            "weighted_se": 0.02,
+            "ci95_low": 0.46,
+            "ci95_high": 0.54,
+            "total_games": 10,
+            "total_truncated": 0,
+            "per_matchup": [],
+        },
+        "human_baseline": None,
+        "replays": [],
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        generate_all_reports(
+            reports_dir=tmp_path / "reports_no_hist",
+            leader_id="OP18-060",
+            preset_name="tiny",
+            champion=deck,
+            catalog=cat,
+            validation=validation,
+            attribution_rows=[],
+            human_diff={"has_human_baseline": False, "diff_rows": []},
+            history=[],
+            ppo_cycles=[],
+            polish_log=[],
+            promoted_adapter=None,
+        )
+    legend_warnings = [
+        w for w in caught if issubclass(w.category, UserWarning) and "No artists with labels" in str(w.message)
+    ]
+    assert legend_warnings == []
 
 
 def test_cli_v2_flags_and_upstream_subcommands(

@@ -126,3 +126,122 @@ def test_multi_leader_two_rounds_h2h_and_resume(tmp_path: Path):
     assert [r["champion_id"] for r in summary2["leaders"]] == [
         r["champion_id"] for r in summary["leaders"]
     ]
+
+
+def test_multi_leader_forwards_all_v2_fields(tmp_path: Path, monkeypatch) -> None:
+    from optcg_opt.config import RunConfig
+
+    captured_cfgs: list[RunConfig] = []
+
+    class _SpyCoEvo:
+        def __init__(self, cfg: RunConfig, max_screen_cards=None) -> None:
+            captured_cfgs.append(cfg)
+
+        def run(self) -> dict:
+            return {
+                "champion_id": f"c-{captured_cfgs[-1].leader}",
+                "champion_cards": {"OP18-093": 4},
+                "heldout_wr": 0.55,
+                "heldout_se": 0.02,
+                "ci95_low": 0.51,
+                "ci95_high": 0.59,
+                "vs_human_paired": {"delta_wr": 0.02},
+                "promoted_adapter_path": None,
+            }
+
+    prev_root = tmp_path / "prev_multi"
+    (prev_root / "leaders" / "OP18-060").mkdir(parents=True)
+    monkeypatch.setattr("optcg_opt.multi_leader.CoEvolutionOrchestrator", _SpyCoEvo)
+    monkeypatch.setattr(
+        MultiLeaderOrchestrator,
+        "_compute_h2h_matrix",
+        lambda self, _s: [
+            {"row_leader": "OP18-060", "col_leader": "OP18-060", "wr": 0.5, "games": 0, "wins": 0},
+            {"row_leader": "OP18-021", "col_leader": "OP18-021", "wr": 0.5, "games": 0, "wins": 0},
+            {"row_leader": "OP18-060", "col_leader": "OP18-021", "wr": 0.5, "games": 4, "wins": 2},
+            {"row_leader": "OP18-021", "col_leader": "OP18-060", "wr": 0.5, "games": 4, "wins": 2},
+        ],
+    )
+
+    cfg = MultiLeaderConfig(
+        leaders=["OP18-060", "OP18-021"],
+        preset=PresetConfig(name="tiny-spy", coevolution_cycles=0, heldout_seeds=2),
+        work_dir=tmp_path / "multi_spy",
+        artifacts_dir=ARTIFACTS,
+        meta_opponents=[
+            MetaOpponent(id="OP13-004#0", name="Sabo", leader="OP13-004", weight=1.0),
+        ],
+        dynamic_meta_rounds=2,
+        objective="robust_core",
+        cvar_k=5,
+        consistency_penalty=0.03,
+        multi_variant_opponents=False,
+        train_variants_per_opp=6,
+        blind_variants_per_opp=4,
+        use_compile=True,
+        resume_from=prev_root,
+        rerun_screening_on_deepen=True,
+        counter_adapt_top_k=2,
+        device="cpu",
+    )
+    MultiLeaderOrchestrator(cfg, max_screen_cards=2, h2h_seeds=2).run()
+
+    assert len(captured_cfgs) == 4
+    for rc in captured_cfgs:
+        assert rc.cvar_k == 5
+        assert rc.consistency_penalty == 0.03
+        assert rc.multi_variant_opponents is False
+        assert rc.train_variants_per_opp == 6
+        assert rc.blind_variants_per_opp == 4
+        assert rc.use_compile is True
+        assert rc.rerun_screening_on_deepen is True
+        assert rc.counter_adapt_top_k == 2
+
+    assert captured_cfgs[0].resume_from == prev_root / "leaders" / "OP18-060"
+    assert captured_cfgs[1].resume_from is None
+    assert captured_cfgs[2].resume_from is None
+    assert captured_cfgs[3].resume_from is None
+
+
+def test_build_dynamic_meta_preserves_ai_champion_variants_on_enrich() -> None:
+    from optcg_opt.legality import CardCatalog
+    from optcg_opt.multi_leader import _build_dynamic_meta, _deserialize_meta, _serialize_meta
+    from optcg_opt.opponent_pool import enrich_meta_opponents_with_variants
+
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    sabo_custom = {"OP13-004": 1, "OP18-093": 4}
+    champ_cards = {"OP18-064": 4, "OP18-093": 46}
+    non_champ_var = {"OP18-021": 1, "OP18-084": 4}
+
+    base = [
+        MetaOpponent(id="OP13-004#0", name="Sabo", leader="OP13-004", weight=0.6, cards=sabo_custom),
+        MetaOpponent(
+            id="OP18-021#0",
+            name="Franky",
+            leader="OP18-021",
+            weight=0.4,
+            variant_decks=[non_champ_var],
+            variant_labels=["Franky-v1"],
+            blind_variant_decks=[non_champ_var],
+            blind_variant_labels=["Franky-blind-v1"],
+        ),
+    ]
+    champions = {"OP13-004": {"champion_cards": champ_cards}}
+    dyn = _build_dynamic_meta(base, champions, cat)
+    roundtrip = _deserialize_meta(_serialize_meta(dyn))
+    enriched = enrich_meta_opponents_with_variants(roundtrip, cat, train_k=3, blind_k=2)
+
+    by_id = {o.id: o for o in enriched}
+    sabo = by_id["OP13-004#0"]
+    assert sabo.cards == champ_cards
+    assert sabo.variant_decks == [champ_cards]
+    assert sabo.blind_variant_decks == [champ_cards]
+    assert sabo.variant_labels == ["Sabo (AI Champ)"]
+    assert sabo.blind_variant_labels == ["Sabo (AI Champ)"]
+
+    franky = by_id["OP18-021#0"]
+    assert franky.variant_decks == [non_champ_var]
+    assert franky.variant_labels == ["Franky-v1"]
+    assert franky.blind_variant_decks == [non_champ_var]
+    assert franky.blind_variant_labels == ["Franky-blind-v1"]
+

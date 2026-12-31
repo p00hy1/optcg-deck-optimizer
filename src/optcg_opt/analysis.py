@@ -117,12 +117,17 @@ class AblationAnalyzer:
         self.validator = validator
 
     def _pick_replacement(self, deck: Deck, exclude_id: str, ranked_pool: list[str]) -> str:
+        leader_info = self.validator.catalog.get_card(deck.leader)
+        if leader_info is None:
+            raise RuntimeError(f"Unknown leader {deck.leader}")
         partners = self.validator.banned_partner_map()
         for cid in ranked_pool:
             if cid == exclude_id:
                 continue
             info = self.validator.catalog.get_card(cid)
             if info is None:
+                continue
+            if self.validator._is_card_legal_for_leader(info, leader_info) is not None:
                 continue
             if deck.cards.get(cid, 0) >= info.copy_limit:
                 continue
@@ -165,7 +170,7 @@ class AblationAnalyzer:
                 del counts[cid]
             counts[rep_id] = counts.get(rep_id, 0) + 1
             d = Deck(leader=champion.leader, cards=counts)
-            if self.validator.validate(d):
+            if self.validator.validate(d, check_user_constraints=False):
                 continue
             ablated_decks.append(d)
             meta_rows.append((cid, qty, rep_id))
@@ -375,6 +380,14 @@ def _extract_human_delta(summary: dict[str, Any]) -> float | None:
 
 
 def _extract_blind_wr(summary: dict[str, Any]) -> float | None:
+    tvb = summary.get("train_vs_blind")
+    if isinstance(tvb, dict) and tvb.get("blind_wr") is not None:
+        return float(tvb["blind_wr"])
+    val = summary.get("validation")
+    if isinstance(val, dict):
+        val_tvb = val.get("train_vs_blind")
+        if isinstance(val_tvb, dict) and val_tvb.get("blind_wr") is not None:
+            return float(val_tvb["blind_wr"])
     if summary.get("blind_wr") is not None:
         return float(summary["blind_wr"])
     for key in ("blind_validation", "blind"):
@@ -385,7 +398,6 @@ def _extract_blind_wr(summary: dict[str, Any]) -> float | None:
             champ = blk.get("champion")
             if isinstance(champ, dict) and champ.get("weighted_wr") is not None:
                 return float(champ["weighted_wr"])
-    val = summary.get("validation")
     if isinstance(val, dict):
         for key in ("blind_generalization", "blind_champion", "blind"):
             blk = val.get(key)
@@ -477,6 +489,8 @@ def compare_run_summaries(
     )
 
     return {
+        "leader_a": summary_a.get("leader"),
+        "leader_b": summary_b.get("leader"),
         "heldout_wr_a": heldout_wr_a,
         "heldout_wr_b": heldout_wr_b,
         "heldout_wr_delta": heldout_wr_delta,

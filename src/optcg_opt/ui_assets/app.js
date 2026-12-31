@@ -33,6 +33,7 @@
     customOppSeq: 1,
     upstreamStatus: null,
     upstreamPollTimer: null,
+    upstreamPollFailCount: 0,
     runsList: [],
   };
 
@@ -92,8 +93,16 @@
   }
 
   function fmtPct(v, digits = 1) {
-    if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
-    return `${(Number(v) * 100).toFixed(digits)}%`;
+    if (v === null || v === undefined) return "—";
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "—";
+    return `${(n * 100).toFixed(digits)}%`;
+  }
+
+  function fmtZ(v, digits = 2) {
+    if (v === null || v === undefined) return "—";
+    const n = Number(v);
+    return Number.isFinite(n) ? n.toFixed(digits) : "—";
   }
 
   function colorPips(colors) {
@@ -137,6 +146,14 @@
     return data;
   }
 
+  function apiPost(url, body = {}) {
+    return apiJson(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
   function leaderObj(id) {
     return (state.boot?.leaders || []).find((l) => l.cardNumber === id) || null;
   }
@@ -158,6 +175,24 @@
     });
     if (items.some((l) => l.cardNumber === prev)) sel.value = prev;
     else if (items.length) sel.value = items[0].cardNumber;
+  }
+
+  function syncSelectedLeaderFromSelect() {
+    const sel = $("leader-select");
+    const next = sel ? sel.value : "";
+    if (!next || next === state.selectedLeader) return;
+    state.selectedLeader = next;
+    state.deckCards = {};
+    state.lockedCards = {};
+    state.bannedCards.clear();
+    state.poolLeader = null;
+    if (state.resumeFromRun) {
+      setDeepenMode("");
+      toast("已切換領航，已自動取消接力深化模式");
+    }
+    renderLeaderMeta();
+    renderMetaSliders();
+    updateCliPreview();
   }
 
   function renderLeaderMeta() {
@@ -199,7 +234,7 @@
   }
 
   function isSelfMetaEntry(o) {
-    return state.mode === "single" && o.leader === state.selectedLeader;
+    return !o.isCustom && state.mode === "single" && o.leader === state.selectedLeader;
   }
 
   function externalMetaTotal() {
@@ -297,15 +332,37 @@
     drawer.appendChild(grid);
   }
 
-  async function toggleVariantDrawer(leaderId, drawer) {
-    const key = `${$("select-format").value}|${leaderId}`;
-    if (state.openVariantLeaders.has(leaderId)) {
-      state.openVariantLeaders.delete(leaderId);
+  function renderCustomOpponentDrawer(drawer, opp) {
+    clear(drawer);
+    const entries = Object.entries(opp.cards || {})
+      .sort((a, b) => Number(b[1]) - Number(a[1]) || a[0].localeCompare(b[0]));
+    const total = entries.reduce((acc, [, q]) => acc + Number(q || 0), 0);
+    const head = el("div", { class: "variant-drawer-head" });
+    head.appendChild(el("span", {}, `自訂對手牌表 · ${opp.leader}`));
+    head.appendChild(el("span", { class: "chip xs accent" }, `${total} 張`));
+    drawer.appendChild(head);
+    if (!entries.length) {
+      drawer.appendChild(el("p", { class: "muted" }, "無牌表資料"));
+      return;
+    }
+    const cardText = entries.map(([cid, qty]) => `${qty}×${cid}`).join(" · ");
+    drawer.appendChild(el("div", { class: "variant-card-preview mono" }, cardText));
+  }
+
+  async function toggleVariantDrawer(opp, drawer) {
+    const openKey = opp.id;
+    if (state.openVariantLeaders.has(openKey)) {
+      state.openVariantLeaders.delete(openKey);
       drawer.classList.add("hidden");
       return;
     }
-    state.openVariantLeaders.add(leaderId);
+    state.openVariantLeaders.add(openKey);
     drawer.classList.remove("hidden");
+    if (opp.isCustom) {
+      renderCustomOpponentDrawer(drawer, opp);
+      return;
+    }
+    const key = `${$("select-format").value}|${opp.leader}`;
     if (state.variantsCache[key]) {
       renderVariantDrawerContent(drawer, state.variantsCache[key]);
       return;
@@ -313,7 +370,7 @@
     clear(drawer);
     drawer.appendChild(el("p", { class: "muted" }, "載入變體清單中…"));
     try {
-      const qs = new URLSearchParams({ leader: leaderId, format: $("select-format").value });
+      const qs = new URLSearchParams({ leader: opp.leader, format: $("select-format").value });
       const data = await apiJson(`/api/opponents/variants?${qs.toString()}`);
       state.variantsCache[key] = data;
       renderVariantDrawerContent(drawer, data);
@@ -341,17 +398,22 @@
       nameDiv.appendChild(document.createTextNode(o.name));
       const isSpec = o.hasSpecialist !== undefined ? Boolean(o.hasSpecialist) : Boolean(l?.hasAdapter);
       const specChip = el("span", { class: isSpec ? "chip xs ok" : "chip xs warn" }, isSpec ? "專精 v74" : "通用 AI");
-      const sliderAttrs = { type: "range", min: "0", max: "0.40", step: "0.01", value: String(o.weight) };
+      const sliderAttrs = { type: "range", min: "0", max: "0.50", step: "0.01", value: String(o.weight) };
       if (selfDedupe) sliderAttrs.disabled = "disabled";
       const slider = el("input", sliderAttrs);
       const pctText = selfDedupe ? "內戰" : `${((o.weight / total) * scale * 100).toFixed(1)}%`;
       const pct = el("span", { class: "mono meta-pct", style: "text-align:right" }, pctText);
-      const drawer = el("div", { class: state.openVariantLeaders.has(o.leader) ? "variant-drawer" : "variant-drawer hidden" });
-      const varBtn = el("button", { type: "button", class: "btn-xs", title: "檢視訓練與盲測變體" }, "變體");
-      varBtn.addEventListener("click", () => toggleVariantDrawer(o.leader, drawer));
-      if (state.openVariantLeaders.has(o.leader)) {
-        const key = `${$("select-format").value}|${o.leader}`;
-        if (state.variantsCache[key]) renderVariantDrawerContent(drawer, state.variantsCache[key]);
+      const isOpen = state.openVariantLeaders.has(o.id);
+      const drawer = el("div", { class: isOpen ? "variant-drawer" : "variant-drawer hidden" });
+      const varBtn = el("button", { type: "button", class: "btn-xs", title: o.isCustom ? "檢視自訂 50 張牌表" : "檢視訓練與盲測變體" }, o.isCustom ? "牌表" : "變體");
+      varBtn.addEventListener("click", () => toggleVariantDrawer(o, drawer));
+      if (isOpen) {
+        if (o.isCustom) {
+          renderCustomOpponentDrawer(drawer, o);
+        } else {
+          const key = `${$("select-format").value}|${o.leader}`;
+          if (state.variantsCache[key]) renderVariantDrawerContent(drawer, state.variantsCache[key]);
+        }
       }
       slider.addEventListener("input", () => {
         state.metaWeights[idx].weight = Number(slider.value);
@@ -364,6 +426,7 @@
           toast("至少需保留 1 位對手");
           return;
         }
+        state.openVariantLeaders.delete(o.id);
         state.metaWeights.splice(idx, 1);
         renderMetaSliders();
         populateAddMetaSelect();
@@ -400,10 +463,9 @@
     }
     statusEl.textContent = "驗證牌表中…";
     try {
-      const res = await apiJson("/api/opponents/parse-deck", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, format: $("select-format").value }),
+      const res = await apiPost("/api/opponents/parse-deck", {
+        text,
+        format: $("select-format").value,
       });
       if (!res.valid) {
         statusEl.textContent = `牌表不合法：${(res.errors || []).slice(0, 3).join(" · ")}`;
@@ -425,6 +487,7 @@
       $("custom-opp-name").value = "";
       statusEl.textContent = `已驗證加入：${oppName} (${res.total_cards} 張 · ${res.has_specialist ? "專精 v74" : "通用 AI"})`;
       renderMetaSliders();
+      populateAddMetaSelect();
       updateCliPreview();
       toast(`已加入自訂對手 ${oppName}`);
     } catch (err) {
@@ -459,12 +522,18 @@
     }
     banner.classList.remove("hidden");
     $("deepen-run-label").textContent = state.resumeFromRun;
+    $("leader-search").value = "";
+    $("input-run-name").value = "";
+    state.deckCards = {};
+    state.lockedCards = {};
+    state.bannedCards.clear();
+    state.poolLeader = null;
     if (formatName && (formatName === "standard" || formatName === "extra")) {
       $("select-format").value = formatName;
-      populateLeaderSelects($("leader-search").value, "leader-select");
-      populateLeaderSelects($("multi-leader-search").value, "multi-leader-select");
       resetMetaForFormat();
     }
+    populateLeaderSelects("", "leader-select");
+    populateLeaderSelects($("multi-leader-search").value, "multi-leader-select");
     if (leader) {
       state.mode = "single";
       document.querySelectorAll(".seg-btn[data-mode]").forEach((x) => x.classList.toggle("active", x.dataset.mode === "single"));
@@ -473,10 +542,9 @@
       state.selectedLeader = leader;
       const sel = $("leader-select");
       if (Array.from(sel.options).some((opt) => opt.value === leader)) sel.value = leader;
-      state.poolLeader = null;
-      renderLeaderMeta();
-      renderMetaSliders();
     }
+    renderLeaderMeta();
+    renderMetaSliders();
     updateCliPreview();
   }
 
@@ -642,6 +710,7 @@
     clearTimeout(state.upstreamPollTimer);
     try {
       const st = await apiJson("/api/upstream/sync-status");
+      state.upstreamPollFailCount = 0;
       const line = $("upstream-sync-status-line");
       const syncBtn = $("btn-upstream-sync");
       if (st.status === "running") {
@@ -650,10 +719,30 @@
         state.upstreamPollTimer = setTimeout(pollUpstreamSyncStatus, 1500);
       } else if (st.status === "succeeded") {
         const res = st.result || {};
-        line.textContent = `同步完成：已更新至 ${res.target_model_release || "—"} @ ${shortSha(res.target_sha)}（請重啟 UI 載入新模型）`;
+        line.textContent = `同步完成：已更新至 ${res.target_model_release || "—"} @ ${shortSha(res.target_sha)}（已即時重新載入模型與卡池）`;
         syncBtn.disabled = true;
         $("upstream-badge").className = "chip ok mono";
         $("upstream-badge").textContent = "已同步";
+        try {
+          state.boot = await apiJson("/api/bootstrap");
+          state.poolLeader = null;
+          state.variantsCache = {};
+          renderLocalUpstreamBadge(state.boot.upstream);
+          populateLeaderSelects($("leader-search").value, "leader-select");
+          populateLeaderSelects($("multi-leader-search").value, "multi-leader-select");
+          const fmt = $("select-format").value;
+          const metaMap = new Map((state.boot.meta?.[fmt] || []).map((o) => [o.leader, Boolean(o.hasSpecialist)]));
+          state.metaWeights.forEach((o) => {
+            const l = leaderObj(o.leader);
+            o.hasSpecialist = l ? Boolean(l.hasAdapter) : Boolean(metaMap.get(o.leader));
+          });
+          renderLeaderMeta();
+          renderMetaSliders();
+          populateAddMetaSelect();
+          updateCliPreview();
+        } catch {
+          line.textContent += "（重新載入 bootstrap 失敗，請手動重新整理頁面）";
+        }
         toast("上游安全同步完成");
       } else if (st.status === "failed") {
         const rolled = st.result?.rolled_back ? "（既有快取未受影響）" : "";
@@ -661,7 +750,14 @@
         syncBtn.disabled = false;
       }
     } catch {
-      state.upstreamPollTimer = setTimeout(pollUpstreamSyncStatus, 2500);
+      state.upstreamPollFailCount += 1;
+      if (state.upstreamPollFailCount <= 8) {
+        const delay = Math.min(30000, 1500 * (2 ** (state.upstreamPollFailCount - 1)));
+        state.upstreamPollTimer = setTimeout(pollUpstreamSyncStatus, delay);
+      } else {
+        $("upstream-sync-status-line").textContent = "無法連線取得同步狀態，已停止輪詢，請稍後重試。";
+        $("btn-upstream-sync").disabled = false;
+      }
     }
   }
 
@@ -674,11 +770,8 @@
       const body = {};
       if (state.upstreamStatus?.latest_sha) body.target_sha = state.upstreamStatus.latest_sha;
       if (state.upstreamStatus?.latest_model_release) body.target_model_release = state.upstreamStatus.latest_model_release;
-      await apiJson("/api/upstream/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      await apiPost("/api/upstream/sync", body);
+      state.upstreamPollFailCount = 0;
       pollUpstreamSyncStatus();
     } catch (err) {
       line.textContent = `無法啟動同步：${err.message}`;
@@ -912,15 +1005,11 @@
   async function validateCurrentDeck() {
     const p = buildRunPayload();
     try {
-      const res = await apiJson("/api/validate-deck", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          leader: state.selectedLeader,
-          format: p.format_name,
-          cards: state.deckCards,
-          constraints: p.constraints,
-        }),
+      const res = await apiPost("/api/validate-deck", {
+        leader: state.selectedLeader,
+        format: p.format_name,
+        cards: state.deckCards,
+        constraints: p.constraints,
       });
       const banner = $("deck-validation-banner");
       if (res.valid) {
@@ -1039,11 +1128,7 @@
   async function startRun() {
     try {
       const payload = buildRunPayload();
-      const started = await apiJson("/api/runs/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      const started = await apiPost("/api/runs/start", payload);
       state.lastRunStatus = "running";
       state.pollFailCount = 0;
       toast(`任務已啟動：${started.run_name || ""}`);
@@ -1056,7 +1141,7 @@
 
   async function stopRun() {
     try {
-      await apiJson("/api/runs/stop", { method: "POST" });
+      await apiPost("/api/runs/stop", {});
       toast("已送出安全中止信號");
       pollRunStatus();
     } catch (err) {
@@ -1275,6 +1360,11 @@
         reloadBtn.disabled = true;
         dlBtn.disabled = true;
         state.selectedLiveReplay = "";
+        state.lastAutoReplay = "";
+        clear($("live-replay-meta"));
+        const tlBox = $("live-replay-timeline");
+        clear(tlBox);
+        tlBox.appendChild(el("p", { class: "muted" }, "等待 Stage 1 演化中途或階段完成後自動錄製抽樣對局…"));
         return;
       }
       sel.disabled = false;
@@ -1343,8 +1433,10 @@
 
   // Results
   function fmtSignedPct(v, digits = 2) {
-    if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
-    const pct = Number(v) * 100;
+    if (v === null || v === undefined) return "—";
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "—";
+    const pct = n * 100;
     return `${pct >= 0 ? "+" : ""}${pct.toFixed(digits)}%`;
   }
 
@@ -1353,15 +1445,26 @@
     if (!cmpSel) return;
     const prev = cmpSel.value;
     clear(cmpSel);
-    runs.forEach((r) => {
+    const eligible = runs.filter(
+      (r) =>
+        r.mode === "single"
+        && r.has_summary !== false
+        && (r.has_summary === true || r.has_dashboard || (r.heldout_wr !== null && r.heldout_wr !== undefined)),
+    );
+    eligible.forEach((r) => {
       const wr = r.heldout_wr !== null && r.heldout_wr !== undefined ? ` (${fmtPct(r.heldout_wr)})` : "";
-      cmpSel.appendChild(el("option", { value: r.run_name }, `${r.run_name} · ${r.mode === "multi" ? "多領航" : (r.leader || "?")}${wr}`));
+      cmpSel.appendChild(el("option", { value: r.run_name }, `${r.run_name} · ${r.leader || "?"}${wr}`));
     });
-    if (!runs.length) return;
-    if (prev && runs.some((r) => r.run_name === prev)) cmpSel.value = prev;
+    if (!eligible.length) {
+      cmpSel.appendChild(el("option", { value: "" }, "（無已完成單領航實驗）"));
+      cmpSel.disabled = true;
+      return;
+    }
+    cmpSel.disabled = false;
+    if (prev && eligible.some((r) => r.run_name === prev)) cmpSel.value = prev;
     else {
-      const other = runs.find((r) => r.run_name !== activeRunName);
-      cmpSel.value = other ? other.run_name : runs[0].run_name;
+      const other = eligible.find((r) => r.run_name !== activeRunName);
+      cmpSel.value = other ? other.run_name : eligible[0].run_name;
     }
   }
 
@@ -1422,6 +1525,19 @@
     card.classList.remove("hidden");
     $("btn-close-compare").classList.remove("hidden");
     $("compare-title-text").textContent = `${data.run_a} (A) vs ${data.run_b} (B)`;
+
+    const warnBox = $("compare-result");
+    if (warnBox) {
+      clear(warnBox);
+      if (data.leader_a && data.leader_b && data.leader_a !== data.leader_b) {
+        warnBox.classList.remove("hidden");
+        warnBox.appendChild(
+          el("span", { class: "chip warn" }, `⚠ 注意：兩份實驗領航不同（${data.leader_a} vs ${data.leader_b}），勝率與牌表差異僅供參考。`),
+        );
+      } else {
+        warnBox.classList.add("hidden");
+      }
+    }
 
     const kpis = $("compare-kpi-strip");
     clear(kpis);
@@ -1492,8 +1608,8 @@
 
   function renderOppAuditCard(s) {
     const card = $("res-opp-audit-card");
-    const audit = s.validation?.opponent_audit;
-    const counter = s.validation?.counter_adaptation;
+    const audit = s.validation?.opponent_audit || s.opponent_audit;
+    const counter = s.validation?.counter_adaptation || s.counter_adaptation;
     const auditRows = Array.isArray(audit?.rows) ? audit.rows : [];
     const counterRows = Array.isArray(counter?.rows) ? counter.rows : [];
     if (!auditRows.length && !counterRows.length) {
@@ -1600,15 +1716,17 @@
     const s = payload.summary;
     const champVal = (s.validation || {}).champion || {};
     const vsH = (s.validation || {}).vs_human_paired;
-    const tvb = (s.validation || {}).train_vs_blind;
+    const tvb = (s.validation || {}).train_vs_blind || s.train_vs_blind;
     const tvbGap = tvb ? (tvb.gap ?? tvb.generalization_gap ?? tvb.delta_wr ?? (tvb.drop !== undefined ? -Number(tvb.drop) : null)) : null;
+    const tvbGapNum = tvbGap !== null && tvbGap !== undefined ? Number(tvbGap) : NaN;
+    const tvbOverfit = Boolean(tvb && (tvb.overfit_warning || tvb.warning || (Number.isFinite(tvbGapNum) && tvbGapNum >= 0.05)));
     const tvbVal = tvb
-      ? (tvbGap !== null && tvbGap !== undefined ? fmtSignedPct(tvbGap, 2) : fmtPct(tvb.blind_wr, 2))
+      ? (Number.isFinite(tvbGapNum) ? fmtSignedPct(tvbGapNum, 2) : fmtPct(tvb.blind_wr, 2))
       : "—";
     const tvbSub = tvb
-      ? `訓練 ${fmtPct(tvb.train_wr, 1)} · 盲測 ${fmtPct(tvb.blind_wr, 1)}${(tvb.overfit_warning || tvb.warning) ? " · 注意落差" : ""}`
+      ? `訓練 ${fmtPct(tvb.train_wr, 1)} · 盲測 ${fmtPct(tvb.blind_wr, 1)}${tvbOverfit ? " · ⚠ 過擬合警示" : ""}`
       : "未啟用未見變體盲測";
-    const audit = (s.validation || {}).opponent_audit;
+    const audit = (s.validation || {}).opponent_audit || s.opponent_audit;
     const auditVal = audit && audit.total_opponents
       ? `${audit.specialist_count}/${audit.total_opponents} 專精`
       : "—";
@@ -1619,7 +1737,7 @@
     kpis.append(
       kpiCard("領航 / 冠軍", s.leader_name || s.leader || "—", s.champion_id || "—"),
       kpiCard("Held-out Meta 勝率", fmtPct(champVal.weighted_wr, 2), `±${fmtPct(champVal.weighted_se, 2)} SE · n=${champVal.total_games || 0}`),
-      kpiCard("vs 人類上位表", vsH ? `${vsH.delta_wr >= 0 ? "+" : ""}${(vsH.delta_wr * 100).toFixed(2)}%` : "—", vsH ? `z = ${Number(vsH.z_score).toFixed(2)} (${vsH.n_pairs} 對局)` : "無基準表"),
+      kpiCard("vs 人類上位表", vsH ? fmtSignedPct(vsH.delta_wr, 2) : "—", vsH ? `z = ${fmtZ(vsH.z_score, 2)} (${vsH.n_pairs} 對局)` : "無基準表"),
       kpiCard("Stage-2 LoRA", s.promoted_adapter ? "已升級" : "保留基準", `模式: ${s.search_mode || "hybrid_bandit"} / ${s.objective || "weighted"}`),
       kpiCard("訓練 vs 盲測落差", tvbVal, tvbSub),
       kpiCard("專精對手覆蓋", auditVal, auditSub),
@@ -1638,6 +1756,9 @@
 
     const repList = $("res-replay-list");
     clear(repList);
+    clear($("res-replay-meta"));
+    clear($("results-replay-viewer"));
+    $("results-replay-viewer").classList.add("hidden");
     const reps = (s.validation && s.validation.replays) || [];
     if (!reps.length) {
       repList.appendChild(el("p", { class: "muted" }, "此實驗未擷取回放檔。"));
@@ -1673,9 +1794,6 @@
         }
         repList.appendChild(item);
       });
-      clear($("res-replay-meta"));
-      clear($("results-replay-viewer"));
-      $("results-replay-viewer").classList.add("hidden");
     }
   }
 
@@ -1696,8 +1814,12 @@
     const rows = [...((state.resultsData?.summary?.validation?.champion?.per_matchup) || [])];
     const { key, dir } = state.matchupSort;
     rows.sort((a, b) => {
-      const av = a[key] ?? ""; const bv = b[key] ?? "";
-      return (typeof av === "string" ? av.localeCompare(bv) : (Number(av) - Number(bv))) * dir;
+      if (key === "opponent_name") {
+        return String(a[key] ?? "").localeCompare(String(b[key] ?? "")) * dir;
+      }
+      const av = a[key] !== null && a[key] !== undefined && Number.isFinite(Number(a[key])) ? Number(a[key]) : -999;
+      const bv = b[key] !== null && b[key] !== undefined && Number.isFinite(Number(b[key])) ? Number(b[key]) : -999;
+      return (av - bv) * dir;
     });
     const tbody = $("res-matchup-tbody");
     clear(tbody);
@@ -1747,9 +1869,14 @@
     });
     const { key, dir } = state.attrSort;
     rows.sort((a, b) => {
-      const av = a[key] ?? (key === "role" ? "" : -999);
-      const bv = b[key] ?? (key === "role" ? "" : -999);
-      return (typeof av === "string" ? av.localeCompare(bv) : (Number(av) - Number(bv))) * dir;
+      if (key === "card_id" || key === "name" || key === "role") {
+        const av = String(a[key] ?? "");
+        const bv = String(b[key] ?? "");
+        return av.localeCompare(bv) * dir;
+      }
+      const av = a[key] !== null && a[key] !== undefined && Number.isFinite(Number(a[key])) ? Number(a[key]) : -999;
+      const bv = b[key] !== null && b[key] !== undefined && Number.isFinite(Number(b[key])) ? Number(b[key]) : -999;
+      return (av - bv) * dir;
     });
     const tbody = $("res-attr-tbody");
     clear(tbody);
@@ -1779,8 +1906,8 @@
         el("td", {}, r.name),
         el("td", { class: "num" }, r.copies),
         roleTd,
-        el("td", { class: "num mono" }, d !== null && d !== undefined ? `${d >= 0 ? "+" : ""}${(d * 100).toFixed(2)}%` : "—"),
-        el("td", { class: "num mono" }, r.ablation_z !== null && r.ablation_z !== undefined ? Number(r.ablation_z).toFixed(2) : "—"),
+        el("td", { class: "num mono" }, fmtSignedPct(d, 2)),
+        el("td", { class: "num mono" }, fmtZ(r.ablation_z, 2)),
         topTd,
         el("td", { class: "num" }, fmtPct(r.opening_wr)),
         el("td", { class: "num" }, fmtPct(r.drawn_wr)),
@@ -1861,6 +1988,10 @@
       document.querySelectorAll(".seg-btn[data-mode]").forEach((x) => x.classList.toggle("active", x === b));
       $("single-leader-box").classList.toggle("hidden", state.mode !== "single");
       $("multi-leader-box").classList.toggle("hidden", state.mode !== "multi");
+      if (state.mode === "multi" && state.resumeFromRun) {
+        setDeepenMode("");
+        toast("多領航模式不支援接力深化，已自動取消");
+      }
       renderMetaSliders();
       updateCliPreview();
     }));
@@ -1882,6 +2013,7 @@
         state.selectedLeader = "OP18-060";
         $("leader-select").value = "OP18-060";
       }
+      syncSelectedLeaderFromSelect();
       renderLeaderMeta();
       renderMultiChips();
       resetMetaForFormat();
@@ -1889,14 +2021,23 @@
       $("device-status").textContent = `初始化失敗：${err.message}`;
     }
 
-    $("leader-search").addEventListener("input", (e) => populateLeaderSelects(e.target.value, "leader-select"));
-    $("leader-select").addEventListener("change", (e) => {
-      state.selectedLeader = e.target.value;
-      state.deckCards = {};
-      state.poolLeader = null;
-      renderLeaderMeta();
-      renderMetaSliders();
-      updateCliPreview();
+    try {
+      const syncSt = await apiJson("/api/upstream/sync-status");
+      if (syncSt && syncSt.status === "running") {
+        $("upstream-panel").classList.remove("hidden");
+        state.upstreamPollFailCount = 0;
+        pollUpstreamSyncStatus();
+      }
+    } catch {
+      /* ignore optional sync-status check on init */
+    }
+
+    $("leader-search").addEventListener("input", (e) => {
+      populateLeaderSelects(e.target.value, "leader-select");
+      syncSelectedLeaderFromSelect();
+    });
+    $("leader-select").addEventListener("change", () => {
+      syncSelectedLeaderFromSelect();
     });
     $("multi-leader-search").addEventListener("input", (e) => populateLeaderSelects(e.target.value, "multi-leader-select"));
     $("btn-add-leader").addEventListener("click", () => {
@@ -1937,10 +2078,15 @@
     });
 
     $("select-format").addEventListener("change", () => {
+      if (state.resumeFromRun) {
+        setDeepenMode("");
+        toast("已切換賽制，已自動取消接力深化模式");
+      }
       populateLeaderSelects($("leader-search").value, "leader-select");
       populateLeaderSelects($("multi-leader-search").value, "multi-leader-select");
       resetMetaForFormat();
       state.poolLeader = null;
+      syncSelectedLeaderFromSelect();
     });
     $("select-objective").addEventListener("change", () => {
       updateAlphaFieldLabel();
@@ -1991,10 +2137,12 @@
     });
     $("btn-load-human-deck").addEventListener("click", () => {
       const l = leaderObj(state.selectedLeader);
-      if (l && l.defaultDeck) {
+      if (l && l.hasCommunityDeck && Object.keys(l.defaultDeck || {}).length > 0) {
         state.deckCards = { ...l.defaultDeck };
         renderPoolTable(); renderCurrentDeck(); validateCurrentDeck();
         toast("已載入上位基準牌表");
+      } else {
+        toast("此領航無上位基準牌表");
       }
     });
     $("btn-clear-deck").addEventListener("click", () => {
@@ -2019,9 +2167,23 @@
         if (!leader && qty === 1) leader = cid;
         else cards[cid] = (cards[cid] || 0) + qty;
       });
-      if (leader) { state.selectedLeader = leader; $("leader-select").value = leader; renderLeaderMeta(); renderMetaSliders(); }
+      if (leader) {
+        $("leader-search").value = "";
+        populateLeaderSelects("", "leader-select");
+        const sel = $("leader-select");
+        if (Array.from(sel.options).some((opt) => opt.value === leader)) sel.value = leader;
+        state.selectedLeader = leader;
+        if (state.resumeFromRun) {
+          setDeepenMode("");
+          toast("匯入牌表切換領航，已自動取消接力深化模式");
+        }
+        renderLeaderMeta();
+        renderMetaSliders();
+      }
       state.deckCards = cards;
+      state.poolLeader = null;
       $("deck-import-box").classList.add("hidden");
+      updateCliPreview();
       loadPoolIfNeeded(true);
       toast("已匯入牌表");
     });

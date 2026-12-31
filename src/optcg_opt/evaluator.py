@@ -30,8 +30,11 @@ from .model import (
 
 def _resolve_variant_decks(opp: MetaOpponent, variant_split: str) -> list[dict[str, int] | None]:
     """Select opponent decklist variants for the requested split (`train` or `blind`)."""
-    if variant_split == "blind" and opp.blind_variant_decks:
-        return list(opp.blind_variant_decks)
+    if variant_split == "blind":
+        if opp.blind_variant_decks:
+            return list(opp.blind_variant_decks)
+        if opp.variant_decks:
+            return list(opp.variant_decks)
     if variant_split == "train" and opp.variant_decks:
         return list(opp.variant_decks)
     return [opp.cards]
@@ -167,6 +170,7 @@ def format_replay_jsonl(
     seed: str,
     winner: str,
     raw_trace: dict[str, Any],
+    opp_cards: dict[str, int] | None = None,
 ) -> str:
     """Format a Rust game trace into Open OPTCG v2 `.jsonl` web replay format."""
     opp_seat = "p2" if cand_seat == "p1" else "p1"
@@ -183,11 +187,12 @@ def format_replay_jsonl(
             "cards": dict(cand_deck.cards),
         },
     }
-    if opp.cards:
+    effective_opp_cards = opp_cards if opp_cards is not None else opp.cards
+    if effective_opp_cards:
         config[f"{opp_seat}CustomDeck"] = {
             "id": opp.id,
             "leader": opp.leader,
-            "cards": dict(opp.cards),
+            "cards": dict(effective_opp_cards),
         }
     if "timeLimit" in raw_trace:
         config["timeLimit"] = raw_trace["timeLimit"]
@@ -288,6 +293,7 @@ def _select_balanced_traces(
                     seed=job["seed"],
                     winner=res["winner"],
                     raw_trace=res["trace"],
+                    opp_cards=job.get("opp_cards"),
                 ),
             )
         )
@@ -561,6 +567,7 @@ class PairedEvaluator:
             for d_idx in range(len(decks)):
                 cand_id, cand_asset = cand_assets[d_idx]
                 for s_idx, seed in enumerate(seeds):
+                    opp_cards = variants[s_idx % len(variants)]
                     opp_asset = opp_variant_assets[s_idx % len(opp_variant_assets)]
                     for cand_seat in ("p1", "p2"):
                         spec: dict[str, Any] = {
@@ -587,6 +594,7 @@ class PairedEvaluator:
                                 "slot_id": next_slot_id,
                                 "d_idx": d_idx,
                                 "opp": opp,
+                                "opp_cards": opp_cards,
                                 "opp_model_key": opp_model_key,
                                 "cand_seat": cand_seat,
                                 "seed": seed,
