@@ -260,6 +260,26 @@ def cmd_run_multi(args: argparse.Namespace) -> None:
     print(json.dumps(summary, indent=2))
 
 
+def cmd_ui(args: argparse.Namespace) -> None:
+    from .ui_server import create_ui_server
+
+    server = create_ui_server(
+        artifacts_dir=Path(args.artifacts_dir).resolve(),
+        runs_dir=Path(args.runs_dir).resolve(),
+        host=args.host,
+        port=int(args.port),
+    )
+    bound_host, bound_port = server.server_address[:2]
+    print(f"OPTCG Deck Studio running at http://{bound_host}:{bound_port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down UI server.", flush=True)
+    finally:
+        server.ui_context.run_manager.stop()  # type: ignore[attr-defined]
+        server.server_close()
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="optcg-opt", description="OPCG AI Decklist Optimizer")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -307,6 +327,13 @@ def main(argv: list[str] | None = None) -> None:
     )
     _add_shared_opt_args(p_multi)
     p_multi.set_defaults(func=cmd_run_multi)
+
+    p_ui = sub.add_parser("ui", help="Launch the interactive OPTCG Deck Studio web UI")
+    p_ui.add_argument("--artifacts-dir", required=True, help="Cached engine & model directory")
+    p_ui.add_argument("--runs-dir", default="runs", help="Directory holding runs and checkpoints")
+    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=7860)
+    p_ui.set_defaults(func=cmd_ui)
 
     args = parser.parse_args(argv)
     args.func(args)

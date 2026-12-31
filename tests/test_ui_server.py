@@ -1,0 +1,226 @@
+"""Integration tests for the zero-dependency OPTCG Deck Studio Web UI server."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from optcg_opt.legality import CardCatalog
+from optcg_opt.ui_server import create_ui_server
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ARTIFACTS = REPO_ROOT / ".cache" / "artifacts"
+UI_APP_JS = REPO_ROOT / "src" / "optcg_opt" / "ui_assets" / "app.js"
+
+
+def _http_get(url: str) -> tuple[int, str, dict[str, str]]:
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            return resp.status, resp.read().decode("utf-8"), dict(resp.headers.items())
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8"), dict(exc.headers.items())
+
+
+def _http_post(url: str, payload: dict) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+@pytest.fixture
+def ui_url(tmp_path: Path):
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    # Seed a mock completed run
+    sample_run = runs_dir / "demo_op18_060"
+    (sample_run / "reports" / "replays").mkdir(parents=True)
+    (sample_run / "reports" / "summary.json").write_text(
+        json.dumps(
+            {
+                "leader": "OP18-060",
+                "leader_name": "Saint Gunko",
+                "preset": "quick",
+                "champion_id": "OP18-060-demo",
+                "champion_cards": {"OP18-093": 5},
+                "champion_profile": {"curve": {"9": 5}},
+                "validation": {
+                    "champion": {"weighted_wr": 0.58, "weighted_se": 0.03, "total_games": 40, "per_matchup": []},
+                    "replays": [],
+                },
+                "attribution_rows": [],
+                "history": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sample_run / "reports" / "champion_deck.txt").write_text("1xOP18-060\n5xOP18-093\n", encoding="utf-8")
+    (sample_run / "reports" / "dashboard.html").write_text("<!DOCTYPE html><html><body>ok</body></html>", encoding="utf-8")
+    (sample_run / "reports" / "replays" / "match_1.jsonl").write_text('{"kind":"header","version":2}\n', encoding="utf-8")
+
+    def _mock_cmd(_payload: dict) -> list[str]:
+        return [
+            sys.executable,
+            "-u",
+            "-c",
+            "import time; print('mock-start', flush=True); time.sleep(30)",
+        ]
+
+    server = create_ui_server(ARTIFACTS, runs_dir, host="127.0.0.1", port=0, run_cmd_factory=_mock_cmd)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        yield f"http://127.0.0.1:{port}", runs_dir
+    finally:
+        server.ui_context.run_manager.stop()  # type: ignore[attr-defined]
+        server.shutdown()
+        server.server_close()
+
+
+def test_static_assets_zero_cdn_and_valid_js(ui_url):
+    base, _ = ui_url
+    code, html_body, _ = _http_get(f"{base}/")
+    assert code == 200
+    assert "<!DOCTYPE html>" in html_body
+    assert "OPTCG Deck Studio" in html_body
+    # Zero external CDN scripts or stylesheets
+    assert not re.search(r'<script[^>]+src=["\']https?://', html_body, re.IGNORECASE)
+    assert not re.search(r'<link[^>]+href=["\']https?://', html_body, re.IGNORECASE)
+
+    code_css, css_body, _ = _http_get(f"{base}/assets/styles.css")
+    assert code_css == 200 and "--accent" in css_body
+
+    code_js, js_body, _ = _http_get(f"{base}/assets/app.js")
+    assert code_js == 200 and "OPTCG Deck Studio" in js_body
+    assert "innerHTML" not in js_body
+
+    # Blocked arbitrary asset path
+    code_bad, _, _ = _http_get(f"{base}/assets/../ui_server.py")
+    assert code_bad in (400, 404)
+
+    res = subprocess.run(["node", "--check", str(UI_APP_JS)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"JS syntax error: {res.stderr}"
+
+
+def test_bootstrap_pool_and_deck_validation(ui_url):
+    base, _ = ui_url
+    code, raw, _ = _http_get(f"{base}/api/bootstrap")
+    assert code == 200
+    boot = json.loads(raw)
+    leaders = {item["cardNumber"]: item for item in boot["leaders"]}
+    assert "OP18-060" in leaders
+    assert leaders["OP18-060"]["hasAdapter"] is True
+    assert len(boot["meta"]["standard"]) >= 8
+    assert len(boot["meta"]["extra"]) >= 8
+    assert set(boot["presets"].keys()) >= {"quick", "standard", "deep"}
+
+    code_p, raw_p, _ = _http_get(f"{base}/api/pool?leader=OP18-060&format=standard")
+    assert code_p == 200
+    pool = json.loads(raw_p)
+    ids = {c["cardNumber"]: c for c in pool["cards"]}
+    assert "OP18-093" in ids and ids["OP18-093"]["copyLimit"] == 50
+    assert not any(cid.startswith("FIX-") for cid in ids)
+    assert all("Purple" in c["colors"] or "Black" in c["colors"] for c in pool["cards"] if c["colors"])
+
+    # Extra format with max_set_number=17 excludes OP18-*
+    code_e, raw_e, _ = _http_get(f"{base}/api/pool?leader=OP18-060&format=extra&max_set_number=17")
+    assert code_e == 200
+    pool_e = json.loads(raw_e)
+    assert not any(c["cardNumber"].startswith("OP18-") for c in pool_e["cards"])
+
+    # Valid deck vs 49-card invalid deck
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    valid_deck = cat.default_community_deck("OP18-060")
+    assert valid_deck is not None
+    v_code, v_res = _http_post(
+        f"{base}/api/validate-deck",
+        {"leader": "OP18-060", "format": "standard", "cards": valid_deck.cards},
+    )
+    assert v_code == 200 and v_res["valid"] is True and v_res["profile"]["total"] == 50
+
+    short_cards = dict(valid_deck.cards)
+    short_cards["OP18-093"] -= 1
+    s_code, s_res = _http_post(
+        f"{base}/api/validate-deck",
+        {"leader": "OP18-060", "format": "standard", "cards": short_cards},
+    )
+    assert s_code == 200 and s_res["valid"] is False and any("50" in e for e in s_res["errors"])
+
+
+def test_runs_list_summary_replay_and_traversal_guards(ui_url):
+    base, _ = ui_url
+    code, raw, _ = _http_get(f"{base}/api/runs/list")
+    assert code == 200
+    runs = json.loads(raw)["runs"]
+    assert any(r["run_name"] == "demo_op18_060" for r in runs)
+
+    c_sum, raw_sum, _ = _http_get(f"{base}/api/runs/demo_op18_060/summary")
+    assert c_sum == 200
+    sum_data = json.loads(raw_sum)
+    assert sum_data["champion_deck_text"].startswith("1xOP18-060")
+    assert sum_data["replay_files"] == ["match_1.jsonl"]
+
+    c_dash, dash_body, _ = _http_get(f"{base}/api/runs/demo_op18_060/dashboard")
+    assert c_dash == 200 and "<!DOCTYPE html>" in dash_body
+
+    c_rep, rep_body, _ = _http_get(f"{base}/api/runs/demo_op18_060/replays/match_1.jsonl")
+    assert c_rep == 200 and '"version":2' in rep_body
+
+    # Path traversal & invalid run name guards
+    for bad_path in (
+        "/api/runs/..%2Fetc/summary",
+        "/api/runs/bad$name/summary",
+        "/api/runs/demo_op18_060/replays/..%2F..%2Fsummary.json",
+        "/api/runs/demo_op18_060/replays/not_jsonl.txt",
+    ):
+        bad_code, _, _ = _http_get(f"{base}{bad_path}")
+        assert bad_code in (400, 403, 404), f"Expected rejection for {bad_path}, got {bad_code}"
+
+
+def test_run_start_stream_and_stop(ui_url):
+    base, _ = ui_url
+    code, started = _http_post(
+        f"{base}/api/runs/start",
+        {"run_name": "mock_live_test", "mode": "single", "leader": "OP18-060"},
+    )
+    assert code == 202 and started["status"] == "running"
+
+    # Wait briefly for stdout line
+    seen = False
+    for _ in range(20):
+        _, raw_st, _ = _http_get(f"{base}/api/runs/status")
+        st = json.loads(raw_st)
+        if any("mock-start" in ln for ln in st["logs"]):
+            seen = True
+            break
+        time.sleep(0.1)
+    assert seen, "Expected mock-start log line from running subprocess"
+
+    # Reject concurrent second run
+    dup_code, _ = _http_post(
+        f"{base}/api/runs/start",
+        {"run_name": "mock_live_test_2", "mode": "single", "leader": "OP18-060"},
+    )
+    assert dup_code == 409
+
+    # Stop cleanly
+    stop_code, stopped = _http_post(f"{base}/api/runs/stop", {})
+    assert stop_code == 200 and stopped["status"] in ("stopped", "succeeded", "failed")

@@ -1,0 +1,1021 @@
+/* OPTCG Deck Studio — Vanilla JS Client (zero CDN, strict safe DOM rendering) */
+(() => {
+  "use strict";
+
+  const state = {
+    boot: null,
+    mode: "single",
+    selectedLeader: "OP18-060",
+    multiLeaders: ["OP18-060", "OP18-021", "OP13-004"],
+    metaWeights: [],
+    pool: [],
+    poolLeader: null,
+    deckCards: {},
+    lockedCards: {},
+    bannedCards: new Set(),
+    pollTimer: null,
+    resultsData: null,
+    matchupSort: { key: "win_rate", dir: -1 },
+    attrSort: { key: "ablation_delta_wr", dir: -1 },
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, attrs = {}, text = "") {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined) continue;
+      if (k === "class") node.className = v;
+      else if (k === "style") node.setAttribute("style", v);
+      else node.setAttribute(k, String(v));
+    }
+    if (text !== "") node.textContent = String(text);
+    return node;
+  }
+
+  function svgEl(tag, attrs = {}, text = "") {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+    if (text !== "") node.textContent = String(text);
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function toast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.add("show");
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => t.classList.remove("show"), 2200);
+  }
+
+  async function copyText(text, label = "已複製") {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        throw new Error("clipboard unavailable");
+      }
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    toast(label);
+  }
+
+  function fmtPct(v, digits = 1) {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
+    return `${(Number(v) * 100).toFixed(digits)}%`;
+  }
+
+  function colorPips(colors) {
+    const frag = document.createDocumentFragment();
+    (colors || []).forEach((c) => {
+      frag.appendChild(el("span", { class: `color-pip c-${c}`, title: c }));
+    });
+    return frag;
+  }
+
+  // Theme
+  function initTheme() {
+    let saved = "light";
+    try { saved = localStorage.getItem("optcg_ui_theme") || "light"; } catch { /* ignore */ }
+    applyTheme(saved);
+    $("btn-theme-toggle").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      applyTheme(next);
+      try { localStorage.setItem("optcg_ui_theme", next); } catch { /* ignore */ }
+    });
+  }
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    $("btn-theme-toggle").textContent = theme === "dark" ? "亮色" : "暗色";
+  }
+
+  // Tabs
+  function switchTab(tab) {
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${tab}`));
+    if (tab === "deck") loadPoolIfNeeded();
+    if (tab === "monitor") pollRunStatus();
+    if (tab === "results") refreshRunsList();
+  }
+
+  // Bootstrap
+  async function apiJson(url, opts = {}) {
+    const res = await fetch(url, opts);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function leaderObj(id) {
+    return (state.boot?.leaders || []).find((l) => l.cardNumber === id) || null;
+  }
+
+  function populateLeaderSelects(filterText = "", targetSelectId = "leader-select") {
+    const q = filterText.trim().toLowerCase();
+    const fmt = $("select-format").value;
+    const sel = $(targetSelectId);
+    const prev = sel.value || state.selectedLeader;
+    clear(sel);
+    const items = (state.boot?.leaders || []).filter((l) => {
+      if (fmt === "standard" && !l.standardLegal) return false;
+      if (!q) return true;
+      return l.cardNumber.toLowerCase().includes(q) || l.name.toLowerCase().includes(q) || l.colors.join(" ").toLowerCase().includes(q);
+    });
+    items.forEach((l) => {
+      const badge = l.hasAdapter ? " [v74 Adapter]" : "";
+      sel.appendChild(el("option", { value: l.cardNumber }, `${l.cardNumber} · ${l.name} (${l.colors.join("/")})${badge}`));
+    });
+    if (items.some((l) => l.cardNumber === prev)) sel.value = prev;
+    else if (items.length) sel.value = items[0].cardNumber;
+  }
+
+  function renderLeaderMeta() {
+    const l = leaderObj(state.selectedLeader);
+    const box = $("leader-meta-strip");
+    clear(box);
+    if (!l) return;
+    const colChip = el("span", { class: "chip" });
+    colChip.appendChild(colorPips(l.colors));
+    colChip.appendChild(document.createTextNode(` ${l.colors.join(" / ")}`));
+    box.appendChild(colChip);
+    box.appendChild(el("span", { class: l.hasAdapter ? "chip ok" : "chip warn" }, l.hasAdapter ? "已有 v74 專屬 Adapter" : "無現成 Adapter (Stage 2 會訓練全新 LoRA)"));
+    box.appendChild(el("span", { class: l.hasCommunityDeck ? "chip" : "chip warn" }, l.hasCommunityDeck ? "含上位基準牌表" : "無上位基準表"));
+  }
+
+  function renderMultiChips() {
+    const box = $("multi-leader-chips");
+    clear(box);
+    state.multiLeaders.forEach((id) => {
+      const l = leaderObj(id);
+      const chip = el("span", { class: "chip" });
+      if (l) chip.appendChild(colorPips(l.colors));
+      chip.appendChild(document.createTextNode(` ${id}${l ? " " + l.name : ""}`));
+      const rm = el("button", { type: "button", title: "移除" }, "×");
+      rm.addEventListener("click", () => {
+        state.multiLeaders = state.multiLeaders.filter((x) => x !== id);
+        renderMultiChips();
+        updateCliPreview();
+      });
+      chip.appendChild(rm);
+      box.appendChild(chip);
+    });
+  }
+
+  function resetMetaForFormat() {
+    const fmt = $("select-format").value;
+    const raw = state.boot?.meta?.[fmt] || [];
+    state.metaWeights = raw.map((o) => ({
+      id: o.id,
+      name: o.name || o.id,
+      leader: o.leader,
+      weight: Number(o.weight || 0.1),
+    }));
+    renderMetaSliders();
+    updateCliPreview();
+  }
+
+  function renderMetaSliders() {
+    const box = $("meta-sliders");
+    clear(box);
+    const total = state.metaWeights.reduce((acc, o) => acc + Math.max(0, o.weight), 0) || 1;
+    const mirrorOn = $("chk-mirror").checked;
+    const mirrorW = mirrorOn ? Number($("input-mirror-weight").value) : 0;
+    const scale = 1 - mirrorW;
+    state.metaWeights.forEach((o, idx) => {
+      const row = el("div", { class: "meta-row" });
+      const l = leaderObj(o.leader);
+      const nameDiv = el("div", { class: "meta-name", title: `${o.id} ${o.name}` });
+      if (l) nameDiv.appendChild(colorPips(l.colors));
+      nameDiv.appendChild(document.createTextNode(o.name));
+      const slider = el("input", { type: "range", min: "0", max: "0.40", step: "0.01", value: String(o.weight) });
+      const pct = el("span", { class: "mono", style: "text-align:right" }, `${((o.weight / total) * scale * 100).toFixed(1)}%`);
+      slider.addEventListener("input", () => {
+        state.metaWeights[idx].weight = Number(slider.value);
+        updateMetaPcts();
+        updateCliPreview();
+      });
+      row.append(nameDiv, slider, pct);
+      box.appendChild(row);
+    });
+  }
+
+  function updateMetaPcts() {
+    const total = state.metaWeights.reduce((acc, o) => acc + Math.max(0, o.weight), 0) || 1;
+    const mirrorW = $("chk-mirror").checked ? Number($("input-mirror-weight").value) : 0;
+    const scale = 1 - mirrorW;
+    const spans = $("meta-sliders").querySelectorAll(".meta-row > span.mono");
+    state.metaWeights.forEach((o, i) => {
+      if (spans[i]) spans[i].textContent = `${((o.weight / total) * scale * 100).toFixed(1)}%`;
+    });
+  }
+
+  function buildRunPayload() {
+    const locked = {};
+    Object.entries(state.lockedCards).forEach(([k, v]) => { if (v > 0) locked[k] = v; });
+    return {
+      mode: state.mode,
+      leader: state.selectedLeader,
+      leaders: state.multiLeaders,
+      dynamic_meta_rounds: Math.max(1, Number($("input-dynamic-rounds").value || 1)),
+      format_name: $("select-format").value,
+      search_mode: $("select-search-mode").value,
+      preset: $("select-preset").value,
+      objective: $("select-objective").value,
+      minimax_alpha: Number($("input-alpha").value),
+      include_mirror: $("chk-mirror").checked,
+      mirror_weight: Number($("input-mirror-weight").value),
+      run_name: $("input-run-name").value.trim(),
+      seed: Number($("input-seed").value || 42),
+      batch_size: Number($("input-batch-size").value || 256),
+      custom_meta_opponents: state.metaWeights.filter((o) => o.weight > 0),
+      constraints: {
+        locked_cards: locked,
+        banned_cards: Array.from(state.bannedCards).sort(),
+        allowed_sets: $("input-allowed-sets").value.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
+        max_set_number: Number($("input-max-set").value || 0) || null,
+        min_2k_counters: Number($("input-min-2k").value || 0) || null,
+        max_non_counters: Number($("input-max-nonctr").value || 0) || null,
+      },
+    };
+  }
+
+  function updateCliPreview() {
+    const p = buildRunPayload();
+    const parts = ["optcg-opt", p.mode === "multi" ? "run-multi" : "run"];
+    if (p.mode === "multi") {
+      parts.push("--leaders", p.leaders.join(","), "--dynamic-meta-rounds", String(p.dynamic_meta_rounds));
+    } else {
+      parts.push("--leader", p.leader);
+    }
+    parts.push("--preset", p.preset, "--format", p.format_name, "--search-mode", p.search_mode, "--objective", p.objective);
+    if (p.objective === "minimax_blend") parts.push("--minimax-alpha", String(p.minimax_alpha));
+    if (!p.include_mirror) parts.push("--no-mirror");
+    else parts.push("--mirror-weight", String(p.mirror_weight));
+    parts.push("--seed", String(p.seed), "--batch-size", String(p.batch_size));
+    parts.push("--artifacts-dir", state.boot?.artifactsDir || ".cache/artifacts");
+    parts.push("--work-dir", `${state.boot?.runsDir || "runs"}/${p.run_name || "exp_v1"}`);
+    const c = p.constraints;
+    const lockedStr = Object.entries(c.locked_cards).map(([k, v]) => `${k}:${v}`).join(",");
+    if (lockedStr) parts.push("--locked-cards", lockedStr);
+    if (c.banned_cards.length) parts.push("--banned-cards", c.banned_cards.join(","));
+    if (c.allowed_sets.length) parts.push("--allowed-sets", c.allowed_sets.join(","));
+    if (c.max_set_number) parts.push("--max-set-number", String(c.max_set_number));
+    if (c.min_2k_counters) parts.push("--min-2k-counters", String(c.min_2k_counters));
+    if (c.max_non_counters) parts.push("--max-non-counters", String(c.max_non_counters));
+    $("cli-preview").textContent = parts.join(" \\\n  ");
+
+    const nLock = Object.keys(c.locked_cards).length;
+    const nBan = c.banned_cards.length;
+    $("constraint-summary").textContent = (nLock || nBan)
+      ? `已同步：必放 ${nLock} 張 / 排除 ${nBan} 張`
+      : "目前無額外鎖卡 / 黑名單";
+    renderConstraintChips();
+  }
+
+  function renderConstraintChips() {
+    const box = $("constraint-chips");
+    clear(box);
+    const locks = Object.entries(state.lockedCards);
+    const bans = Array.from(state.bannedCards).sort();
+    if (!locks.length && !bans.length) {
+      box.appendChild(el("span", { class: "muted" }, "無額外鎖卡或排除卡。"));
+      return;
+    }
+    locks.forEach(([cid, qty]) => {
+      const chip = el("span", { class: "chip ok" }, `必放 ${cid} ≥ ${qty} `);
+      const rm = el("button", { type: "button" }, "×");
+      rm.addEventListener("click", () => { delete state.lockedCards[cid]; renderPoolTable(); validateCurrentDeck(); updateCliPreview(); });
+      chip.appendChild(rm);
+      box.appendChild(chip);
+    });
+    bans.forEach((cid) => {
+      const chip = el("span", { class: "chip bad" }, `排除 ${cid} `);
+      const rm = el("button", { type: "button" }, "×");
+      rm.addEventListener("click", () => { state.bannedCards.delete(cid); renderPoolTable(); validateCurrentDeck(); updateCliPreview(); });
+      chip.appendChild(rm);
+      box.appendChild(chip);
+    });
+  }
+
+  // Deck Lab
+  async function loadPoolIfNeeded(force = false) {
+    const fmt = $("select-format").value;
+    const maxSet = $("input-max-set").value.trim();
+    const allowed = $("input-allowed-sets").value.trim();
+    const cacheKey = `${state.selectedLeader}|${fmt}|${maxSet}|${allowed}`;
+    if (!force && state.poolLeader === cacheKey) return;
+    $("deck-validation-banner").textContent = "載入合法卡池中...";
+    try {
+      const qs = new URLSearchParams({ leader: state.selectedLeader, format: fmt });
+      if (allowed) qs.set("allowed_sets", allowed);
+      if (Number(maxSet) > 0) qs.set("max_set_number", maxSet);
+      const data = await apiJson(`/api/pool?${qs.toString()}`);
+      state.pool = data.cards || [];
+      state.poolLeader = cacheKey;
+      $("pool-count").textContent = `${data.count} 張`;
+      if (Object.keys(state.deckCards).length === 0 && Object.keys(data.defaultDeck || {}).length > 0) {
+        state.deckCards = { ...data.defaultDeck };
+      }
+      renderPoolTable();
+      renderCurrentDeck();
+      validateCurrentDeck();
+    } catch (err) {
+      $("deck-validation-banner").className = "deck-status-banner invalid";
+      $("deck-validation-banner").textContent = `無法載入卡池：${err.message}`;
+    }
+  }
+
+  function cardById(cid) {
+    return state.pool.find((c) => c.cardNumber === cid) || null;
+  }
+
+  function renderPoolTable() {
+    const tbody = $("pool-tbody");
+    clear(tbody);
+    const q = $("pool-search").value.trim().toLowerCase();
+    const cat = $("pool-category").value;
+    const ctr = $("pool-counter").value;
+    const rows = state.pool.filter((c) => {
+      if (cat !== "all" && c.category !== cat) return false;
+      if (ctr === "2000" && (c.counter || 0) < 2000) return false;
+      if (ctr === "1000" && (c.counter || 0) !== 1000) return false;
+      if (ctr === "0" && (c.counter || 0) > 0) return false;
+      if (!q) return true;
+      return c.cardNumber.toLowerCase().includes(q) || c.name.toLowerCase().includes(q) || c.types.join(" ").toLowerCase().includes(q);
+    }).slice(0, 220);
+
+    rows.forEach((c) => {
+      const qty = state.deckCards[c.cardNumber] || 0;
+      const isLocked = Boolean(state.lockedCards[c.cardNumber]);
+      const isBanned = state.bannedCards.has(c.cardNumber);
+      const tr = el("tr");
+      const idTd = el("td", { class: "mono" });
+      idTd.appendChild(colorPips(c.colors));
+      idTd.appendChild(document.createTextNode(` ${c.cardNumber}`));
+      tr.append(
+        idTd,
+        el("td", {}, c.name),
+        el("td", { class: "num" }, c.cost ?? "—"),
+        el("td", { class: "num" }, c.power ?? "—"),
+        el("td", { class: "num" }, c.counter || 0),
+        el("td", { class: "num" }, c.copyLimit),
+      );
+      const actTd = el("td");
+      const wrap = el("div", { class: "inline-row", style: "gap:4px;flex-wrap:nowrap" });
+      const bMinus = el("button", { type: "button", class: "btn-xs" }, "−");
+      const qSpan = el("span", { class: "mono", style: "min-width:18px;text-align:center" }, String(qty));
+      const bPlus = el("button", { type: "button", class: "btn-xs" }, "+");
+      const bLock = el("button", { type: "button", class: `btn-xs ${isLocked ? "active-lock" : ""}` }, "必放");
+      const bBan = el("button", { type: "button", class: `btn-xs ${isBanned ? "active-ban" : ""}` }, "排除");
+
+      bMinus.addEventListener("click", () => {
+        const next = Math.max(0, (state.deckCards[c.cardNumber] || 0) - 1);
+        if (next === 0) delete state.deckCards[c.cardNumber];
+        else state.deckCards[c.cardNumber] = next;
+        renderPoolTable(); renderCurrentDeck(); validateCurrentDeck();
+      });
+      bPlus.addEventListener("click", () => {
+        const next = Math.min(c.copyLimit, (state.deckCards[c.cardNumber] || 0) + 1);
+        state.deckCards[c.cardNumber] = next;
+        renderPoolTable(); renderCurrentDeck(); validateCurrentDeck();
+      });
+      bLock.addEventListener("click", () => {
+        if (state.lockedCards[c.cardNumber]) delete state.lockedCards[c.cardNumber];
+        else {
+          state.bannedCards.delete(c.cardNumber);
+          state.lockedCards[c.cardNumber] = Math.max(1, state.deckCards[c.cardNumber] || 1);
+        }
+        renderPoolTable(); validateCurrentDeck(); updateCliPreview();
+      });
+      bBan.addEventListener("click", () => {
+        if (state.bannedCards.has(c.cardNumber)) state.bannedCards.delete(c.cardNumber);
+        else {
+          delete state.lockedCards[c.cardNumber];
+          state.bannedCards.add(c.cardNumber);
+        }
+        renderPoolTable(); validateCurrentDeck(); updateCliPreview();
+      });
+      wrap.append(bMinus, qSpan, bPlus, bLock, bBan);
+      actTd.appendChild(wrap);
+      tr.appendChild(actTd);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderCurrentDeck() {
+    const tbody = $("current-deck-tbody");
+    clear(tbody);
+    const entries = Object.entries(state.deckCards).filter(([, q]) => q > 0).sort(([a], [b]) => a.localeCompare(b));
+    let total = 0;
+    entries.forEach(([cid, qty]) => {
+      total += qty;
+      const c = cardById(cid);
+      const tr = el("tr");
+      const st = state.lockedCards[cid] ? "必放" : (state.bannedCards.has(cid) ? "排除" : "—");
+      tr.append(
+        el("td", { class: "num mono" }, `${qty}×`),
+        el("td", {}, `${cid} ${c ? c.name : ""}`),
+        el("td", { class: "num" }, c?.cost ?? "—"),
+        el("td", {}, st),
+      );
+      tbody.appendChild(tr);
+    });
+    $("deck-total-count").textContent = String(total);
+  }
+
+  async function validateCurrentDeck() {
+    const p = buildRunPayload();
+    try {
+      const res = await apiJson("/api/validate-deck", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          leader: state.selectedLeader,
+          format: p.format_name,
+          cards: state.deckCards,
+          constraints: p.constraints,
+        }),
+      });
+      const banner = $("deck-validation-banner");
+      if (res.valid) {
+        banner.className = "deck-status-banner valid";
+        banner.textContent = `合法牌組 (${res.profile.total} 張 / ${res.profile.unique_cards} 種)`;
+      } else {
+        banner.className = "deck-status-banner invalid";
+        banner.textContent = `不合法：${res.errors.slice(0, 3).join(" · ")}`;
+      }
+      const pr = res.profile;
+      $("deck-profile-brief").textContent = `2k:${pr.counter_2k} · 1k:${pr.counter_1k} · 0:${pr.non_counter} · Trg:${pr.triggers}`;
+      renderCostCurveSvg($("deck-curve-svg"), pr.curve, null);
+    } catch (err) {
+      $("deck-validation-banner").className = "deck-status-banner invalid";
+      $("deck-validation-banner").textContent = `驗證失敗：${err.message}`;
+    }
+  }
+
+  // Inline SVG charts
+  function renderCostCurveSvg(container, champCurve, humanCurve) {
+    clear(container);
+    const costs = Array.from(new Set([...Object.keys(champCurve || {}), ...Object.keys(humanCurve || {})]))
+      .sort((a, b) => (Number.isNaN(Number(a)) ? 99 : Number(a)) - (Number.isNaN(Number(b)) ? 99 : Number(b)));
+    if (!costs.length) {
+      container.appendChild(el("p", { class: "muted" }, "無費用分佈資料"));
+      return;
+    }
+    const maxV = Math.max(1, ...costs.map((k) => Math.max((champCurve || {})[k] || 0, (humanCurve || {})[k] || 0)));
+    const W = 460; const H = 150; const padL = 28; const padB = 26; const padT = 14; const padR = 12;
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: "100%", height: H });
+    const innerW = W - padL - padR; const innerH = H - padT - padB;
+    const slotW = innerW / costs.length;
+    costs.forEach((k, i) => {
+      const cVal = (champCurve || {})[k] || 0;
+      const hVal = humanCurve ? (humanCurve[k] || 0) : null;
+      const cx = padL + i * slotW;
+      const bw = hVal !== null ? slotW * 0.36 : slotW * 0.56;
+      const cH = (cVal / maxV) * innerH;
+      const cBar = svgEl("rect", {
+        x: cx + (hVal !== null ? slotW * 0.12 : slotW * 0.22),
+        y: padT + innerH - cH,
+        width: bw,
+        height: cH,
+        rx: 3,
+        fill: "var(--accent)",
+      });
+      cBar.appendChild(svgEl("title", {}, `Cost ${k}: AI ${cVal} 張`));
+      svg.appendChild(cBar);
+      if (hVal !== null) {
+        const hH = (hVal / maxV) * innerH;
+        const hBar = svgEl("rect", {
+          x: cx + slotW * 0.52,
+          y: padT + innerH - hH,
+          width: bw,
+          height: hH,
+          rx: 3,
+          fill: "var(--amber)",
+          opacity: "0.85",
+        });
+        hBar.appendChild(svgEl("title", {}, `Cost ${k}: Human ${hVal} 張`));
+        svg.appendChild(hBar);
+      }
+      svg.appendChild(svgEl("text", { x: cx + slotW / 2, y: H - 8, "text-anchor": "middle", fill: "var(--ink-muted)", "font-size": 11 }, k));
+      if (cVal > 0) {
+        svg.appendChild(svgEl("text", { x: cx + (hVal !== null ? slotW * 0.3 : slotW * 0.5), y: padT + innerH - cH - 3, "text-anchor": "middle", fill: "var(--ink)", "font-size": 10 }, String(cVal)));
+      }
+    });
+    container.appendChild(svg);
+  }
+
+  function renderEvolutionSvg(container, history, humanWr = null) {
+    clear(container);
+    if (!history || !history.length) {
+      container.appendChild(el("p", { class: "muted", style: "padding:18px 0" }, "尚無演化世代紀錄。"));
+      return;
+    }
+    const W = 580; const H = 260; const padL = 44; const padB = 34; const padT = 18; const padR = 16;
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: "100%", height: H });
+    const innerW = W - padL - padR; const innerH = H - padT - padB;
+    const vals = history.flatMap((h) => [h.best_wr || 0, h.mean_wr || 0]);
+    if (humanWr !== null && humanWr !== undefined) vals.push(humanWr);
+    const lo = Math.max(0, Math.min(...vals) - 0.06);
+    const hi = Math.min(1, Math.max(...vals) + 0.06);
+    const span = Math.max(0.05, hi - lo);
+    const xOf = (i) => padL + (history.length === 1 ? innerW / 2 : (i / (history.length - 1)) * innerW);
+    const yOf = (v) => padT + innerH - ((v - lo) / span) * innerH;
+
+    for (let g = 0; g <= 4; g += 1) {
+      const val = lo + (span * g) / 4;
+      const y = yOf(val);
+      svg.appendChild(svgEl("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "var(--border)", "stroke-dasharray": "3 3" }));
+      svg.appendChild(svgEl("text", { x: padL - 6, y: y + 4, "text-anchor": "end", fill: "var(--ink-muted)", "font-size": 10.5 }, `${(val * 100).toFixed(0)}%`));
+    }
+    if (humanWr !== null && humanWr !== undefined) {
+      const hy = yOf(humanWr);
+      svg.appendChild(svgEl("line", { x1: padL, y1: hy, x2: W - padR, y2: hy, stroke: "var(--amber)", "stroke-width": 1.6, "stroke-dasharray": "6 4" }));
+      svg.appendChild(svgEl("text", { x: W - padR, y: hy - 5, "text-anchor": "end", fill: "var(--amber)", "font-size": 10.5 }, `Human ${fmtPct(humanWr)}`));
+    }
+    const bestPts = history.map((h, i) => `${xOf(i)},${yOf(h.best_wr || 0)}`).join(" ");
+    const meanPts = history.map((h, i) => `${xOf(i)},${yOf(h.mean_wr || 0)}`).join(" ");
+    svg.appendChild(svgEl("polyline", { fill: "none", stroke: "var(--ok)", "stroke-width": 1.8, "stroke-dasharray": "4 3", points: meanPts }));
+    svg.appendChild(svgEl("polyline", { fill: "none", stroke: "var(--accent)", "stroke-width": 2.4, points: bestPts }));
+    history.forEach((h, i) => {
+      const cx = xOf(i); const cy = yOf(h.best_wr || 0);
+      const dot = svgEl("circle", { cx, cy, r: 4, fill: "var(--accent)" });
+      dot.appendChild(svgEl("title", {}, `${h.stage} G${h.gen}: Best ${fmtPct(h.best_wr)} / Mean ${fmtPct(h.mean_wr)}`));
+      svg.appendChild(dot);
+      if (i % Math.max(1, Math.ceil(history.length / 8)) === 0 || i === history.length - 1) {
+        svg.appendChild(svgEl("text", { x: cx, y: H - 10, "text-anchor": "middle", fill: "var(--ink-muted)", "font-size": 10 }, `G${h.gen}`));
+      }
+    });
+    container.appendChild(svg);
+  }
+
+  // Live monitor
+  async function startRun() {
+    try {
+      const payload = buildRunPayload();
+      await apiJson("/api/runs/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast("任務已啟動");
+      switchTab("monitor");
+      schedulePoll();
+    } catch (err) {
+      toast(`啟動失敗：${err.message}`);
+    }
+  }
+
+  async function stopRun() {
+    try {
+      await apiJson("/api/runs/stop", { method: "POST" });
+      toast("已送出安全中止信號");
+      pollRunStatus();
+    } catch (err) {
+      toast(`中止失敗：${err.message}`);
+    }
+  }
+
+  function schedulePoll() {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = setTimeout(pollRunStatus, 2000);
+  }
+
+  async function pollRunStatus() {
+    try {
+      const st = await apiJson("/api/runs/status");
+      $("monitor-status-text").textContent = st.status || "idle";
+      $("monitor-meta-line").textContent = st.run_name
+        ? `${st.run_name} · ${st.mode || "single"} · 經過 ${Math.round(st.elapsed_s || 0)} 秒${st.exit_code !== null && st.exit_code !== undefined ? ` · exit ${st.exit_code}` : ""}`
+        : "尚無進行中的任務";
+      $("btn-stop-run").disabled = st.status !== "running";
+
+      const strip = $("stage-strip");
+      clear(strip);
+      (st.stages || []).forEach((sg) => {
+        strip.appendChild(el("div", { class: `stage-pill ${sg.done ? "done" : ""}` }, `${sg.done ? "✓ " : "○ "}${sg.label}`));
+      });
+
+      renderEvolutionSvg($("live-evo-svg"), st.history || []);
+      const logBox = $("monitor-log-box");
+      logBox.textContent = (st.logs && st.logs.length) ? st.logs.join("\n") : "尚無日誌輸出...";
+      logBox.scrollTop = logBox.scrollHeight;
+
+      if (st.status === "running" || st.status === "stopping") schedulePoll();
+    } catch { /* ignore transient */ }
+  }
+
+  // Results
+  async function refreshRunsList() {
+    try {
+      const data = await apiJson("/api/runs/list");
+      const sel = $("select-saved-run");
+      const prev = sel.value;
+      clear(sel);
+      (data.runs || []).forEach((r) => {
+        const wr = r.heldout_wr !== null && r.heldout_wr !== undefined ? ` (${fmtPct(r.heldout_wr)})` : "";
+        sel.appendChild(el("option", { value: r.run_name }, `${r.run_name} · ${r.mode === "multi" ? "多領航" : (r.leader || "?")}${wr}`));
+      });
+      if (data.runs && data.runs.length) {
+        sel.value = data.runs.some((r) => r.run_name === prev) ? prev : data.runs[0].run_name;
+        await loadSavedRun(sel.value);
+      }
+    } catch (err) {
+      toast(`讀取實驗清單失敗：${err.message}`);
+    }
+  }
+
+  async function loadSavedRun(runName) {
+    if (!runName) return;
+    try {
+      const payload = await apiJson(`/api/runs/${encodeURIComponent(runName)}/summary`);
+      renderResults(payload);
+    } catch {
+      $("results-empty").classList.remove("hidden");
+      $("results-content").classList.add("hidden");
+    }
+  }
+
+  function renderResults(payload) {
+    state.resultsData = payload;
+    $("results-empty").classList.add("hidden");
+    $("results-content").classList.remove("hidden");
+
+    const dashLink = $("link-open-dashboard");
+    if (payload.has_dashboard && payload.run_name) {
+      dashLink.href = `/api/runs/${encodeURIComponent(payload.run_name)}/dashboard`;
+      dashLink.classList.remove("hidden");
+    } else {
+      dashLink.classList.add("hidden");
+    }
+
+    const isMulti = payload.mode === "multi" || Array.isArray(payload.summary?.leaders);
+    $("results-single-charts").classList.toggle("hidden", isMulti);
+    $("res-matchup-card").classList.toggle("hidden", isMulti);
+    $("res-attr-card").classList.toggle("hidden", isMulti);
+    $("res-replays-card").classList.toggle("hidden", isMulti);
+    $("res-multi-card").classList.toggle("hidden", !isMulti);
+
+    const kpis = $("results-kpi-strip");
+    clear(kpis);
+    if (isMulti) {
+      const ms = payload.summary;
+      const leaders = ms.leaders || [];
+      kpis.append(
+        kpiCard("領航數", String(leaders.length), `賽制: ${ms.format_name || "standard"}`),
+        kpiCard("動態 Meta 輪次", String(ms.dynamic_meta_rounds || 1), `目標: ${ms.objective || "weighted"}`),
+        kpiCard("Preset", ms.preset || "—", payload.run_name || "匯入報表"),
+      );
+      renderMultiTable(ms);
+      return;
+    }
+
+    const s = payload.summary;
+    const champVal = (s.validation || {}).champion || {};
+    const vsH = (s.validation || {}).vs_human_paired;
+    kpis.append(
+      kpiCard("領航 / 冠軍", s.leader_name || s.leader || "—", s.champion_id || "—"),
+      kpiCard("Held-out Meta 勝率", fmtPct(champVal.weighted_wr, 2), `±${fmtPct(champVal.weighted_se, 2)} SE · n=${champVal.total_games || 0}`),
+      kpiCard("vs 人類上位表", vsH ? `${vsH.delta_wr >= 0 ? "+" : ""}${(vsH.delta_wr * 100).toFixed(2)}%` : "—", vsH ? `z = ${Number(vsH.z_score).toFixed(2)} (${vsH.n_pairs} 對局)` : "無基準表"),
+      kpiCard("Stage-2 LoRA", s.promoted_adapter ? "已升級" : "保留基準", `模式: ${s.search_mode || "hybrid_bandit"} / ${s.objective || "weighted"}`),
+    );
+
+    renderEvolutionSvg($("res-evo-svg"), s.history || [], (s.validation?.human_baseline || {}).weighted_wr ?? null);
+    renderCostCurveSvg($("res-curve-svg"), s.champion_profile?.curve || {}, s.human_diff?.human_profile?.curve || null);
+    $("res-deck-id").textContent = s.champion_id || "";
+    const deckText = payload.champion_deck_text || formatDeckFallback(s.leader, s.champion_cards);
+    $("res-deck-text").textContent = deckText;
+    $("btn-copy-champion-deck").onclick = () => copyText(deckText, "已複製冠軍 50 張牌表");
+
+    renderMatchupTable();
+    renderAttrTable();
+
+    const repList = $("res-replay-list");
+    clear(repList);
+    const reps = (s.validation && s.validation.replays) || [];
+    if (!reps.length) {
+      repList.appendChild(el("p", { class: "muted" }, "此實驗未擷取回放檔。"));
+    } else {
+      reps.forEach((r) => {
+        const item = el("div", { class: "replay-item" });
+        const meta = el("div");
+        meta.appendChild(el("span", { class: r.won ? "chip ok" : "chip bad" }, r.won ? "WIN" : "LOSS"));
+        meta.appendChild(el("span", { style: "margin-left:8px;font-weight:600" }, `${r.opponent_name} (${(r.cand_seat || "").toUpperCase()}, ${r.turns}T)`));
+        item.appendChild(meta);
+        if (payload.run_name) {
+          item.appendChild(el("a", {
+            class: "btn-xs",
+            href: `/api/runs/${encodeURIComponent(payload.run_name)}/replays/${encodeURIComponent(r.filename)}`,
+            download: r.filename,
+          }, "下載 .jsonl"));
+        }
+        repList.appendChild(item);
+      });
+    }
+  }
+
+  function kpiCard(label, value, sub) {
+    const c = el("div", { class: "kpi-card" });
+    c.append(el("div", { class: "kpi-label" }, label), el("div", { class: "kpi-value" }, value), el("div", { class: "kpi-sub" }, sub));
+    return c;
+  }
+
+  function formatDeckFallback(leader, cards) {
+    if (!leader || !cards) return "";
+    const lines = [`1x${leader}`];
+    Object.entries(cards).sort(([a], [b]) => a.localeCompare(b)).forEach(([k, v]) => lines.push(`${v}x${k}`));
+    return lines.join("\n");
+  }
+
+  function renderMatchupTable() {
+    const rows = [...((state.resultsData?.summary?.validation?.champion?.per_matchup) || [])];
+    const { key, dir } = state.matchupSort;
+    rows.sort((a, b) => {
+      const av = a[key] ?? ""; const bv = b[key] ?? "";
+      return (typeof av === "string" ? av.localeCompare(bv) : (Number(av) - Number(bv))) * dir;
+    });
+    const tbody = $("res-matchup-tbody");
+    clear(tbody);
+    rows.forEach((m) => {
+      const tr = el("tr");
+      const nameTd = el("td");
+      nameTd.appendChild(document.createTextNode(`${m.opponent_name} `));
+      if (m.is_mirror) nameTd.appendChild(el("span", { class: "chip warn" }, "Mirror"));
+      const wrTd = el("td", { class: "num" });
+      const barWrap = el("div", { class: "wr-bar-cell" });
+      const bar = el("div", { class: "wr-bar" });
+      bar.appendChild(el("span", { style: `width:${Math.max(0, Math.min(100, (m.win_rate || 0) * 100)).toFixed(1)}%` }));
+      barWrap.append(bar, el("span", { class: "mono" }, fmtPct(m.win_rate)));
+      wrTd.appendChild(barWrap);
+      tr.append(
+        nameTd,
+        el("td", { class: "num" }, fmtPct(m.weight)),
+        el("td", { class: "num" }, String(m.games || 0)),
+        wrTd,
+        el("td", { class: "num" }, `${fmtPct(m.p1_win_rate)} (${m.p1_wins || 0}/${m.p1_games || 0})`),
+        el("td", { class: "num" }, `${fmtPct(m.p2_win_rate)} (${m.p2_wins || 0}/${m.p2_games || 0})`),
+      );
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderAttrTable() {
+    const q = $("res-attr-search").value.trim().toLowerCase();
+    const rows = [...((state.resultsData?.summary?.attribution_rows) || [])].filter((r) => {
+      if (!q) return true;
+      return String(r.card_id || "").toLowerCase().includes(q) || String(r.name || "").toLowerCase().includes(q);
+    });
+    const { key, dir } = state.attrSort;
+    rows.sort((a, b) => {
+      const av = a[key] ?? -999; const bv = b[key] ?? -999;
+      return (typeof av === "string" ? av.localeCompare(bv) : (Number(av) - Number(bv))) * dir;
+    });
+    const tbody = $("res-attr-tbody");
+    clear(tbody);
+    rows.forEach((r) => {
+      const tr = el("tr");
+      const d = r.ablation_delta_wr;
+      tr.append(
+        el("td", { class: "mono" }, r.card_id),
+        el("td", {}, r.name),
+        el("td", { class: "num" }, r.copies),
+        el("td", { class: "num mono" }, d !== null && d !== undefined ? `${d >= 0 ? "+" : ""}${(d * 100).toFixed(2)}%` : "—"),
+        el("td", { class: "num mono" }, r.ablation_z !== null && r.ablation_z !== undefined ? Number(r.ablation_z).toFixed(2) : "—"),
+        el("td", { class: "num" }, fmtPct(r.opening_wr)),
+        el("td", { class: "num" }, fmtPct(r.drawn_wr)),
+        el("td", { class: "num" }, fmtPct(r.played_wr)),
+        el("td", { class: "num" }, fmtPct(r.play_rate)),
+      );
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderMultiTable(ms) {
+    const tbody = $("res-multi-tbody");
+    clear(tbody);
+    (ms.leaders || []).forEach((l) => {
+      const tr = el("tr");
+      tr.append(
+        el("td", {}, `${l.leader} ${l.leader_name || ""}`),
+        el("td", { class: "mono" }, l.champion_id || "—"),
+        el("td", { class: "num" }, fmtPct(l.heldout_wr, 2)),
+        el("td", { class: "num" }, l.vs_human_delta !== null && l.vs_human_delta !== undefined ? `${l.vs_human_delta >= 0 ? "+" : ""}${(l.vs_human_delta * 100).toFixed(2)}%` : "—"),
+      );
+      const act = el("td");
+      const cp = el("button", { type: "button", class: "btn-xs" }, "複製牌表");
+      cp.addEventListener("click", () => copyText(l.champion_deck_text || "", `已複製 ${l.leader}`));
+      act.appendChild(cp);
+      tr.appendChild(act);
+      tbody.appendChild(tr);
+    });
+    const wrap = $("res-h2h-wrap");
+    clear(wrap);
+    const h2h = ms.head_to_head;
+    if (!h2h || (Array.isArray(h2h) && !h2h.length)) return;
+    const leaders = (ms.leaders || []).map((l) => l.leader);
+    const lookup = {};
+    if (Array.isArray(h2h)) {
+      h2h.forEach((x) => {
+        const r = x.row_leader || x.row; const c = x.col_leader || x.col;
+        lookup[`${r}|${c}`] = Number(x.wr ?? x.win_rate);
+      });
+    } else {
+      Object.entries(h2h).forEach(([r, cols]) => {
+        Object.entries(cols || {}).forEach(([c, val]) => {
+          lookup[`${r}|${c}`] = typeof val === "number" ? val : Number(val.wr ?? val.win_rate);
+        });
+      });
+    }
+    const tbl = el("table", { class: "data-table", style: "margin-top:14px" });
+    const thead = el("thead"); const hr = el("tr"); hr.appendChild(el("th", {}, "vs"));
+    leaders.forEach((c) => hr.appendChild(el("th", { class: "num mono" }, c)));
+    thead.appendChild(hr); tbl.appendChild(thead);
+    const tb = el("tbody");
+    leaders.forEach((r) => {
+      const tr = el("tr"); tr.appendChild(el("td", { class: "mono" }, r));
+      leaders.forEach((c) => {
+        const td = el("td", { class: "heat-cell" });
+        if (r === c) { td.textContent = "—"; }
+        else {
+          const v = lookup[`${r}|${c}`];
+          if (Number.isFinite(v)) {
+            td.textContent = fmtPct(v);
+            const alpha = Math.min(0.42, Math.abs(v - 0.5) * 1.1);
+            td.style.background = v >= 0.5 ? `rgba(21,115,71,${alpha.toFixed(2)})` : `rgba(180,35,24,${alpha.toFixed(2)})`;
+          } else td.textContent = "—";
+        }
+        tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    });
+    tbl.appendChild(tb); wrap.appendChild(tbl);
+  }
+
+  // Event wiring
+  async function init() {
+    initTheme();
+    document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+    document.querySelectorAll(".seg-btn").forEach((b) => b.addEventListener("click", () => {
+      state.mode = b.dataset.mode;
+      document.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+      $("single-leader-box").classList.toggle("hidden", state.mode !== "single");
+      $("multi-leader-box").classList.toggle("hidden", state.mode !== "multi");
+      updateCliPreview();
+    }));
+
+    try {
+      state.boot = await apiJson("/api/bootstrap");
+      $("device-status").textContent = state.boot.device.cuda
+        ? `GPU 就緒：${state.boot.device.name}`
+        : `CPU 模式 (${state.boot.device.name})`;
+      populateLeaderSelects("", "leader-select");
+      populateLeaderSelects("", "multi-leader-select");
+      if (state.boot.leaders.some((l) => l.cardNumber === "OP18-060")) {
+        state.selectedLeader = "OP18-060";
+        $("leader-select").value = "OP18-060";
+      }
+      renderLeaderMeta();
+      renderMultiChips();
+      resetMetaForFormat();
+    } catch (err) {
+      $("device-status").textContent = `初始化失敗：${err.message}`;
+    }
+
+    $("leader-search").addEventListener("input", (e) => populateLeaderSelects(e.target.value, "leader-select"));
+    $("leader-select").addEventListener("change", (e) => {
+      state.selectedLeader = e.target.value;
+      state.deckCards = {};
+      state.poolLeader = null;
+      renderLeaderMeta();
+      updateCliPreview();
+    });
+    $("multi-leader-search").addEventListener("input", (e) => populateLeaderSelects(e.target.value, "multi-leader-select"));
+    $("btn-add-leader").addEventListener("click", () => {
+      const id = $("multi-leader-select").value;
+      if (id && !state.multiLeaders.includes(id)) {
+        state.multiLeaders.push(id);
+        renderMultiChips();
+        updateCliPreview();
+      }
+    });
+    $("btn-fill-top-leaders").addEventListener("click", () => {
+      state.multiLeaders = ["OP18-060", "OP18-021", "OP13-004"];
+      renderMultiChips();
+      updateCliPreview();
+    });
+
+    $("select-format").addEventListener("change", () => {
+      populateLeaderSelects($("leader-search").value, "leader-select");
+      populateLeaderSelects($("multi-leader-search").value, "multi-leader-select");
+      resetMetaForFormat();
+      state.poolLeader = null;
+    });
+    $("select-objective").addEventListener("change", () => {
+      $("alpha-field").style.opacity = $("select-objective").value === "minimax_blend" ? "1" : "0.5";
+      updateCliPreview();
+    });
+    $("input-alpha").addEventListener("input", () => { $("val-alpha").textContent = Number($("input-alpha").value).toFixed(2); updateCliPreview(); });
+    $("input-mirror-weight").addEventListener("input", () => {
+      $("val-mirror-weight").textContent = `${Math.round(Number($("input-mirror-weight").value) * 100)}%`;
+      updateMetaPcts(); updateCliPreview();
+    });
+    $("chk-mirror").addEventListener("change", () => { updateMetaPcts(); updateCliPreview(); });
+    $("btn-reset-meta").addEventListener("click", resetMetaForFormat);
+    ["select-search-mode", "select-preset", "input-run-name", "input-seed", "input-batch-size", "input-dynamic-rounds", "input-allowed-sets", "input-max-set", "input-min-2k", "input-max-nonctr"].forEach((id) => {
+      $(id).addEventListener("input", updateCliPreview);
+      $(id).addEventListener("change", updateCliPreview);
+    });
+    $("btn-copy-cli").addEventListener("click", () => copyText($("cli-preview").textContent, "已複製 CLI 指令"));
+    $("btn-start-run").addEventListener("click", startRun);
+
+    // Deck Lab events
+    ["pool-search", "pool-category", "pool-counter"].forEach((id) => {
+      $(id).addEventListener("input", renderPoolTable);
+      $(id).addEventListener("change", renderPoolTable);
+    });
+    $("btn-load-human-deck").addEventListener("click", () => {
+      const l = leaderObj(state.selectedLeader);
+      if (l && l.defaultDeck) {
+        state.deckCards = { ...l.defaultDeck };
+        renderPoolTable(); renderCurrentDeck(); validateCurrentDeck();
+        toast("已載入上位基準牌表");
+      }
+    });
+    $("btn-clear-deck").addEventListener("click", () => {
+      state.deckCards = {};
+      renderPoolTable(); renderCurrentDeck(); validateCurrentDeck();
+    });
+    $("btn-copy-deck-lab").addEventListener("click", () => {
+      const lines = [`1x${state.selectedLeader}`];
+      Object.entries(state.deckCards).sort(([a], [b]) => a.localeCompare(b)).forEach(([k, v]) => lines.push(`${v}x${k}`));
+      copyText(lines.join("\n") + "\n", "已複製 50 張牌表");
+    });
+    $("btn-import-deck-toggle").addEventListener("click", () => $("deck-import-box").classList.toggle("hidden"));
+    $("btn-import-cancel").addEventListener("click", () => $("deck-import-box").classList.add("hidden"));
+    $("btn-import-apply").addEventListener("click", () => {
+      const raw = $("deck-import-textarea").value;
+      const cards = {};
+      let leader = null;
+      raw.split(/\r?\n/).forEach((line) => {
+        const m = line.trim().match(/^(\d+)\s*x?\s*([A-Z0-9]+-[A-Z0-9]+)$/i);
+        if (!m) return;
+        const qty = Number(m[1]); const cid = m[2].toUpperCase();
+        if (!leader && qty === 1) leader = cid;
+        else cards[cid] = (cards[cid] || 0) + qty;
+      });
+      if (leader) { state.selectedLeader = leader; $("leader-select").value = leader; renderLeaderMeta(); }
+      state.deckCards = cards;
+      $("deck-import-box").classList.add("hidden");
+      loadPoolIfNeeded(true);
+      toast("已匯入牌表");
+    });
+
+    // Monitor events
+    $("btn-refresh-status").addEventListener("click", pollRunStatus);
+    $("btn-stop-run").addEventListener("click", stopRun);
+
+    // Results events
+    $("btn-refresh-runs").addEventListener("click", refreshRunsList);
+    $("select-saved-run").addEventListener("change", (e) => loadSavedRun(e.target.value));
+    $("res-attr-search").addEventListener("input", renderAttrTable);
+    $("res-matchup-table").querySelectorAll("th[data-sort]").forEach((th) => th.addEventListener("click", () => {
+      const k = th.dataset.sort;
+      state.matchupSort = { key: k, dir: state.matchupSort.key === k ? -state.matchupSort.dir : -1 };
+      renderMatchupTable();
+    }));
+    $("res-attr-table").querySelectorAll("th[data-sort]").forEach((th) => th.addEventListener("click", () => {
+      const k = th.dataset.sort;
+      state.attrSort = { key: k, dir: state.attrSort.key === k ? -state.attrSort.dir : -1 };
+      renderAttrTable();
+    }));
+    $("input-load-summary-file").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        renderResults({ run_name: "", mode: Array.isArray(parsed.leaders) ? "multi" : "single", summary: parsed, has_dashboard: false });
+        toast(`已載入 ${file.name}`);
+      } catch (err) {
+        toast(`JSON 解析失敗：${err.message}`);
+      }
+    });
+
+    $("alpha-field").style.opacity = "0.5";
+  }
+
+  init();
+})();

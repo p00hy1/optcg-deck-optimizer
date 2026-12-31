@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Interactive deckbuilding, constraint, training monitor, and results studio for One Piece Card Game AI deck optimization." />
+  <title>OPTCG Deck Studio</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-mark" aria-hidden="true">OP</div>
+      <div>
+        <h1 class="brand-title">OPTCG Deck Studio</h1>
+        <p class="brand-subtitle" id="device-status">正在連線引擎...</p>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="主導覽">
+      <button type="button" class="tab-btn active" id="tab-btn-config" data-tab="config">設定與啟動</button>
+      <button type="button" class="tab-btn" id="tab-btn-deck" data-tab="deck">牌表與約束</button>
+      <button type="button" class="tab-btn" id="tab-btn-monitor" data-tab="monitor">即時進度</button>
+      <button type="button" class="tab-btn" id="tab-btn-results" data-tab="results">結果與報表</button>
+    </nav>
+    <div class="topbar-actions">
+      <button type="button" class="btn-ghost" id="btn-theme-toggle" title="切換亮色 / 暗色主題">暗色</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TAB 1: CONFIG & LAUNCH -->
+    <section class="tab-panel active" id="panel-config" aria-labelledby="tab-btn-config">
+      <div class="split-grid">
+        <div class="card">
+          <div class="card-head">
+            <h2>搜尋目標與演算法設定</h2>
+            <div class="segmented" role="group" aria-label="執行模式">
+              <button type="button" class="seg-btn active" id="mode-single" data-mode="single">單領航</button>
+              <button type="button" class="seg-btn" id="mode-multi" data-mode="multi">多領航動態 Meta</button>
+            </div>
+          </div>
+
+          <div class="field-group" id="single-leader-box">
+            <label for="leader-search">搜尋並選擇領航 (Leader)</label>
+            <input type="search" id="leader-search" placeholder="輸入卡號或名稱，例如 OP18-060、Sabo、Franky..." autocomplete="off" />
+            <select id="leader-select" aria-label="選擇領航"></select>
+            <div class="inline-meta" id="leader-meta-strip"></div>
+          </div>
+
+          <div class="field-group hidden" id="multi-leader-box">
+            <label for="multi-leader-search">新增多領航清單</label>
+            <div class="inline-row">
+              <input type="search" id="multi-leader-search" placeholder="搜尋領航加入..." autocomplete="off" />
+              <select id="multi-leader-select" aria-label="選擇要加入的領航"></select>
+              <button type="button" class="btn-secondary" id="btn-add-leader">加入</button>
+            </div>
+            <div class="chip-list" id="multi-leader-chips"></div>
+            <div class="field-row-2">
+              <div class="field">
+                <label for="input-dynamic-rounds">動態 Meta 輪次</label>
+                <input type="number" id="input-dynamic-rounds" min="1" max="5" value="1" />
+              </div>
+              <div class="field">
+                <label>快速填入</label>
+                <button type="button" class="btn-secondary" id="btn-fill-top-leaders">填入 Top 3 (OP18-060/021/13-004)</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="field-row-3">
+            <div class="field">
+              <label for="select-format">賽制 (Format)</label>
+              <select id="select-format">
+                <option value="standard">Standard (標準退環境)</option>
+                <option value="extra">Extra (無退環境)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="select-search-mode">搜尋模式</label>
+              <select id="select-search-mode">
+                <option value="hybrid_bandit">Hybrid Bandit (UCB1 + MAP-Elites)</option>
+                <option value="classic">Classic GA</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="select-preset">算力檔位</label>
+              <select id="select-preset">
+                <option value="quick">Quick (~15-30m)</option>
+                <option value="standard" selected>Standard (~2-4h)</option>
+                <option value="deep">Deep (~6-12h)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field-row-2">
+            <div class="field">
+              <label for="select-objective">優化目標</label>
+              <select id="select-objective">
+                <option value="weighted">Meta 加權勝率最高</option>
+                <option value="minimax_blend">Minimax 穩健保底混合</option>
+              </select>
+            </div>
+            <div class="field" id="alpha-field">
+              <label for="input-alpha">Minimax 權重 α：<span class="mono" id="val-alpha">0.25</span></label>
+              <input type="range" id="input-alpha" min="0" max="1" step="0.05" value="0.25" />
+            </div>
+          </div>
+
+          <div class="field-row-3">
+            <div class="field">
+              <label for="input-run-name">實驗名稱 (Drive 目錄)</label>
+              <input type="text" id="input-run-name" value="op18_060_standard_v1" placeholder="英數 . _ -" />
+            </div>
+            <div class="field">
+              <label for="input-seed">隨機種子</label>
+              <input type="number" id="input-seed" value="42" />
+            </div>
+            <div class="field">
+              <label for="input-batch-size">GPU Batch Size</label>
+              <input type="number" id="input-batch-size" min="8" max="2048" step="8" value="256" />
+            </div>
+          </div>
+
+          <div class="divider"></div>
+          <div class="field-row-2">
+            <div class="field">
+              <label for="input-allowed-sets">限定彈數 (選配，逗號分隔)</label>
+              <input type="text" id="input-allowed-sets" placeholder="例如 OP13,OP18,EB05" />
+            </div>
+            <div class="field">
+              <label for="input-max-set">OP 彈數上限 (選配)</label>
+              <input type="number" id="input-max-set" min="0" max="99" value="0" placeholder="0 = 不限制" />
+            </div>
+          </div>
+          <div class="field-row-2">
+            <div class="field">
+              <label for="input-min-2k">2000 反擊下限 (選配)</label>
+              <input type="number" id="input-min-2k" min="0" max="50" value="0" placeholder="0 = 官方規則" />
+            </div>
+            <div class="field">
+              <label for="input-max-nonctr">無反擊卡上限 (選配)</label>
+              <input type="number" id="input-max-nonctr" min="0" max="50" value="0" placeholder="0 = 官方規則" />
+            </div>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <h2>對手環境權重 (Meta)</h2>
+              <button type="button" class="btn-ghost" id="btn-reset-meta">重設預設</button>
+            </div>
+            <div class="mirror-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="chk-mirror" checked />
+                <span>納入內戰 Mirror Match</span>
+              </label>
+              <div class="range-inline">
+                <input type="range" id="input-mirror-weight" min="0" max="0.35" step="0.01" value="0.12" />
+                <span class="mono" id="val-mirror-weight">12%</span>
+              </div>
+            </div>
+            <div class="meta-list" id="meta-sliders"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>啟動 / 指令預覽</h2>
+              <button type="button" class="btn-secondary" id="btn-copy-cli">複製 CLI 指令</button>
+            </div>
+            <pre class="code-box" id="cli-preview"></pre>
+            <div class="action-bar">
+              <span class="muted" id="constraint-summary">目前無額外鎖卡 / 黑名單</span>
+              <button type="button" class="btn-primary" id="btn-start-run">啟動 / 斷點續跑</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: DECK LAB & CONSTRAINTS -->
+    <section class="tab-panel" id="panel-deck" aria-labelledby="tab-btn-deck">
+      <div class="deck-toolbar">
+        <div class="deck-status-banner valid" id="deck-validation-banner">載入卡池中...</div>
+        <div class="toolbar-buttons">
+          <button type="button" class="btn-secondary" id="btn-load-human-deck">載入人類上位表</button>
+          <button type="button" class="btn-secondary" id="btn-clear-deck">清空牌表</button>
+          <button type="button" class="btn-secondary" id="btn-import-deck-toggle">匯入文字</button>
+          <button type="button" class="btn-primary" id="btn-copy-deck-lab">複製 50 張牌表</button>
+        </div>
+      </div>
+
+      <div class="card hidden" id="deck-import-box">
+        <label for="deck-import-textarea">貼上 OPTCGSim / Open OPTCG 標準文字牌表</label>
+        <textarea id="deck-import-textarea" rows="6" placeholder="1xOP18-060&#10;4xOP18-064&#10;..."></textarea>
+        <div class="action-bar">
+          <button type="button" class="btn-ghost" id="btn-import-cancel">取消</button>
+          <button type="button" class="btn-primary" id="btn-import-apply">套用匯入</button>
+        </div>
+      </div>
+
+      <div class="deck-layout">
+        <div class="card">
+          <div class="card-head">
+            <h2>合法卡池 <span class="muted mono" id="pool-count">0</span></h2>
+            <div class="filter-bar">
+              <input type="search" id="pool-search" placeholder="搜尋卡號 / 名稱 / 特徵..." />
+              <select id="pool-category">
+                <option value="all">全部類別</option>
+                <option value="character">Character</option>
+                <option value="event">Event</option>
+                <option value="stage">Stage</option>
+              </select>
+              <select id="pool-counter">
+                <option value="all">全部反擊</option>
+                <option value="2000">2000 反擊</option>
+                <option value="1000">1000 反擊</option>
+                <option value="0">無反擊</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="pool-table">
+              <thead>
+                <tr>
+                  <th>卡號</th>
+                  <th>名稱</th>
+                  <th class="num">費用</th>
+                  <th class="num">攻擊</th>
+                  <th class="num">反擊</th>
+                  <th class="num">上限</th>
+                  <th>操作 / 搜尋約束</th>
+                </tr>
+              </thead>
+              <tbody id="pool-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <h2>目前構築 (<span class="mono" id="deck-total-count">0</span>/50)</h2>
+              <span class="muted mono" id="deck-profile-brief">—</span>
+            </div>
+            <div id="deck-curve-svg" class="svg-box"></div>
+            <div class="table-wrap compact">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="num">張數</th>
+                    <th>卡牌</th>
+                    <th class="num">費</th>
+                    <th>狀態</th>
+                  </tr>
+                </thead>
+                <tbody id="current-deck-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>搜尋約束摘要</h3>
+            <p class="muted">在左側卡池點擊「必放」鎖定最低張數，或點「排除」加入黑名單，設定會自動同步到「設定與啟動」。</p>
+            <div class="chip-list" id="constraint-chips"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: LIVE MONITOR -->
+    <section class="tab-panel" id="panel-monitor" aria-labelledby="tab-btn-monitor">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>任務狀態：<span id="monitor-status-text">idle</span></h2>
+            <p class="muted mono" id="monitor-meta-line">尚無進行中的任務</p>
+          </div>
+          <div class="toolbar-buttons">
+            <button type="button" class="btn-secondary" id="btn-refresh-status">立即重新整理</button>
+            <button type="button" class="btn-danger" id="btn-stop-run" disabled>安全中止 (保留 Checkpoint)</button>
+          </div>
+        </div>
+        <div class="stage-strip" id="stage-strip"></div>
+      </div>
+
+      <div class="split-grid">
+        <div class="card">
+          <h3>即時演化勝率曲線</h3>
+          <div id="live-evo-svg" class="svg-box tall"></div>
+        </div>
+        <div class="card">
+          <h3>執行日誌 (最後 200 行)</h3>
+          <pre class="log-box" id="monitor-log-box">等待任務啟動...</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: RESULTS & INSPECTOR -->
+    <section class="tab-panel" id="panel-results" aria-labelledby="tab-btn-results">
+      <div class="card">
+        <div class="card-head">
+          <div class="inline-row grow">
+            <label for="select-saved-run">選擇已完成實驗</label>
+            <select id="select-saved-run"></select>
+            <button type="button" class="btn-secondary" id="btn-refresh-runs">重新整理</button>
+          </div>
+          <div class="toolbar-buttons">
+            <label class="btn-secondary file-btn" for="input-load-summary-file">匯入 summary.json</label>
+            <input type="file" id="input-load-summary-file" accept=".json,application/json" hidden />
+            <a class="btn-primary hidden" id="link-open-dashboard" target="_blank" rel="noopener noreferrer">開啟完整離線儀表板</a>
+          </div>
+        </div>
+      </div>
+
+      <div id="results-empty" class="card empty-state">
+        <h2>尚無可檢視的實驗結果</h2>
+        <p class="muted">請在「設定與啟動」執行實驗，或直接匯入 Colab 產出的 <code>summary.json</code> / <code>multi_leader_summary.json</code>。</p>
+      </div>
+
+      <div id="results-content" class="hidden stack">
+        <div class="kpi-strip" id="results-kpi-strip"></div>
+
+        <div class="split-grid" id="results-single-charts">
+          <div class="card">
+            <h3>演化勝率曲線</h3>
+            <div id="res-evo-svg" class="svg-box tall"></div>
+          </div>
+          <div class="card">
+            <h3>冠軍牌表與費用曲線</h3>
+            <div id="res-curve-svg" class="svg-box"></div>
+            <div class="action-bar">
+              <span class="muted mono" id="res-deck-id"></span>
+              <button type="button" class="btn-primary" id="btn-copy-champion-deck">複製冠軍 50 張牌表</button>
+            </div>
+            <pre class="code-box compact-code" id="res-deck-text"></pre>
+          </div>
+        </div>
+
+        <div class="card" id="res-matchup-card">
+          <h3>對局勝率矩陣 (點擊表頭排序)</h3>
+          <div class="table-wrap">
+            <table class="data-table sortable" id="res-matchup-table">
+              <thead>
+                <tr>
+                  <th data-sort="opponent_name">對手</th>
+                  <th class="num" data-sort="weight">權重</th>
+                  <th class="num" data-sort="games">局數</th>
+                  <th class="num" data-sort="win_rate">總勝率</th>
+                  <th class="num" data-sort="p1_win_rate">先攻 (P1)</th>
+                  <th class="num" data-sort="p2_win_rate">後攻 (P2)</th>
+                </tr>
+              </thead>
+              <tbody id="res-matchup-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="res-attr-card">
+          <div class="card-head">
+            <h3>單卡效益歸因分析</h3>
+            <input type="search" id="res-attr-search" placeholder="搜尋卡號 / 名稱..." />
+          </div>
+          <div class="table-wrap">
+            <table class="data-table sortable" id="res-attr-table">
+              <thead>
+                <tr>
+                  <th data-sort="card_id">卡號</th>
+                  <th data-sort="name">名稱</th>
+                  <th class="num" data-sort="copies">張數</th>
+                  <th class="num" data-sort="ablation_delta_wr">移除 ΔWR</th>
+                  <th class="num" data-sort="ablation_z">z</th>
+                  <th class="num" data-sort="opening_wr">起手 WR</th>
+                  <th class="num" data-sort="drawn_wr">抽到 WR</th>
+                  <th class="num" data-sort="played_wr">打出 WR</th>
+                  <th class="num" data-sort="play_rate">打出率</th>
+                </tr>
+              </thead>
+              <tbody id="res-attr-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card hidden" id="res-multi-card">
+          <h3>多領航排行榜與跨領航對戰熱力圖</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>領航</th>
+                  <th>Champion ID</th>
+                  <th class="num">Held-out WR</th>
+                  <th class="num">vs Human Δ</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="res-multi-tbody"></tbody>
+            </table>
+          </div>
+          <div id="res-h2h-wrap" class="table-wrap"></div>
+        </div>
+
+        <div class="card" id="res-replays-card">
+          <div class="card-head">
+            <h3>代表性對局回放 (.jsonl)</h3>
+            <a class="link-plain" href="https://daavoo.github.io/open-optcg/#replay" target="_blank" rel="noopener noreferrer">開啟 Open OPTCG 重播器 ↗</a>
+          </div>
+          <div class="replay-list" id="res-replay-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

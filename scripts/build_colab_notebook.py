@@ -142,6 +142,30 @@ print("Engine & model cache verified:", CACHE_DIR)"""
 
 cells.append(
     nbf.v4.new_code_cell(
+        """#@title 3B. 一鍵啟動互動式 Web UI 操作介面（推薦，免改程式碼）
+import os
+from optcg_opt.ui_server import launch_colab_ui
+
+OPEN_WEB_UI = True #@param {type:"boolean"}
+UI_PORT = 7860 #@param {type:"integer"}
+UI_HEIGHT = 920 #@param {type:"integer"}
+OPEN_IN_NEW_TAB = False #@param {type:"boolean"}
+
+if OPEN_WEB_UI:
+    os.makedirs(os.path.join(DRIVE_ROOT, "runs"), exist_ok=True)
+    ui_server = launch_colab_ui(
+        artifacts_dir=CACHE_DIR,
+        runs_dir=os.path.join(DRIVE_ROOT, "runs"),
+        port=UI_PORT,
+        height=UI_HEIGHT,
+        open_in_window=OPEN_IN_NEW_TAB,
+    )
+    print("提示：若想用表單無人值守批次執行，也可直接跳過此格執行下方 Cell 4–6。")"""
+    )
+)
+
+cells.append(
+    nbf.v4.new_code_cell(
         """#@title 4. 搜尋設定（單/多領航、賽制、目標函數、搜尋模式與選配護欄）
 import json
 import os

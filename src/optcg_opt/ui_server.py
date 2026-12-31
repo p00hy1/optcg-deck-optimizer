@@ -1,0 +1,907 @@
+"""Zero-dependency interactive Web UI server for optcg-deck-optimizer.
+
+Works natively inside Google Colab Pro/Pro+ (via
+`google.colab.output.serve_kernel_port_as_iframe` / `serve_kernel_port_as_window`)
+and locally via `optcg-opt ui`. Uses only the Python standard library.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+import torch
+import yaml
+
+from .config import (
+    DEFAULT_META_PATH,
+    DEFAULT_PRESETS_PATH,
+    ConstraintsConfig,
+)
+from .legality import CardCatalog, Deck, DeckValidator
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+UI_ASSETS_DIR = Path(__file__).resolve().parent / "ui_assets"
+DEFAULT_EXTRA_META_PATH = REPO_ROOT / "configs" / "meta_extra.yaml"
+
+_ALLOWED_ASSETS = {
+    "styles.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+}
+_SAFE_RUN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}\.jsonl$")
+
+_ACTIVE_COLAB_SERVER: ThreadingHTTPServer | None = None
+
+
+def _is_safe_run_name(name: str) -> bool:
+    return bool(_SAFE_RUN_NAME_RE.match(name)) and ".." not in name
+
+
+def _safe_child_path(base_dir: Path, *parts: str) -> Path | None:
+    base_resolved = base_dir.resolve()
+    try:
+        candidate = base_resolved.joinpath(*parts).resolve()
+    except OSError:
+        return None
+    if candidate == base_resolved or not candidate.is_relative_to(base_resolved):
+        return None
+    return candidate
+
+
+def _load_json_safe(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _format_locked_arg(locked: dict[str, int] | str) -> str:
+    if isinstance(locked, str):
+        return locked.strip()
+    items = [f"{str(k).strip().upper()}:{int(v)}" for k, v in sorted(locked.items()) if int(v) > 0]
+    return ",".join(items)
+
+
+def _format_csv_arg(values: list[str] | str) -> str:
+    if isinstance(values, str):
+        return ",".join(p.strip().upper() for p in values.split(",") if p.strip())
+    return ",".join(sorted({str(v).strip().upper() for v in values if str(v).strip()}))
+
+
+def _parse_constraints_payload(raw: dict[str, Any] | None) -> ConstraintsConfig:
+    raw = raw or {}
+    locked_raw = raw.get("locked_cards") or {}
+    locked: dict[str, int] = {}
+    if isinstance(locked_raw, dict):
+        for k, v in locked_raw.items():
+            try:
+                qty = int(v)
+            except (TypeError, ValueError):
+                continue
+            if qty > 0:
+                locked[str(k).strip().upper()] = qty
+    elif isinstance(locked_raw, str):
+        for part in locked_raw.split(","):
+            item = part.strip()
+            if not item:
+                continue
+            if ":" in item:
+                cid, qs = item.split(":", 1)
+                locked[cid.strip().upper()] = int(qs.strip())
+            else:
+                locked[item.upper()] = 1
+
+    banned_raw = raw.get("banned_cards") or []
+    banned = (
+        [p.strip().upper() for p in banned_raw.split(",") if p.strip()]
+        if isinstance(banned_raw, str)
+        else [str(p).strip().upper() for p in banned_raw if str(p).strip()]
+    )
+
+    allowed_raw = raw.get("allowed_sets") or []
+    allowed = (
+        [p.strip().upper() for p in allowed_raw.split(",") if p.strip()]
+        if isinstance(allowed_raw, str)
+        else [str(p).strip().upper() for p in allowed_raw if str(p).strip()]
+    )
+
+    def _opt_pos_int(val: Any) -> int | None:
+        if val in (None, "", 0, "0"):
+            return None
+        parsed = int(val)
+        return parsed if parsed > 0 else None
+
+    return ConstraintsConfig(
+        locked_cards=locked,
+        banned_cards=banned,
+        allowed_sets=allowed,
+        max_set_number=_opt_pos_int(raw.get("max_set_number")),
+        min_2k_counters=_opt_pos_int(raw.get("min_2k_counters")),
+        max_non_counters=_opt_pos_int(raw.get("max_non_counters")),
+    ).normalized()
+
+
+class RunManager:
+    """Thread-safe manager for at most one active `optcg_opt.cli` subprocess."""
+
+    def __init__(self, artifacts_dir: Path, runs_dir: Path) -> None:
+        self.artifacts_dir = artifacts_dir.resolve()
+        self.runs_dir = runs_dir.resolve()
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._log_thread: threading.Thread | None = None
+        self._logs: deque[str] = deque(maxlen=200)
+        self._state: dict[str, Any] = {
+            "status": "idle",
+            "run_name": None,
+            "mode": None,
+            "work_dir": None,
+            "started_at": None,
+            "ended_at": None,
+            "exit_code": None,
+            "cmd": [],
+            "error": None,
+        }
+
+    def _build_command(self, payload: dict[str, Any], work_dir: Path) -> tuple[list[str], str]:
+        mode = str(payload.get("mode") or "single").strip().lower()
+        if mode not in ("single", "multi"):
+            raise ValueError(f"Unsupported mode: {mode}")
+
+        preset = str(payload.get("preset") or "standard").strip().lower()
+        if preset not in ("quick", "standard", "deep"):
+            raise ValueError(f"Unsupported preset: {preset}")
+
+        fmt = str(payload.get("format_name") or payload.get("format") or "standard").strip().lower()
+        if fmt not in ("standard", "extra"):
+            raise ValueError(f"Unsupported format: {fmt}")
+
+        objective = str(payload.get("objective") or "weighted").strip().lower()
+        if objective not in ("weighted", "minimax_blend"):
+            raise ValueError(f"Unsupported objective: {objective}")
+
+        search_mode = str(payload.get("search_mode") or "hybrid_bandit").strip().lower()
+        if search_mode not in ("hybrid_bandit", "classic"):
+            raise ValueError(f"Unsupported search_mode: {search_mode}")
+
+        minimax_alpha = max(0.0, min(1.0, float(payload.get("minimax_alpha", 0.25))))
+        mirror_weight = max(0.0, min(0.5, float(payload.get("mirror_weight", 0.12))))
+        include_mirror = bool(payload.get("include_mirror", True))
+        seed = int(payload.get("seed", 42))
+        batch_size = max(8, int(payload.get("batch_size", 256)))
+        dynamic_meta_rounds = max(1, int(payload.get("dynamic_meta_rounds", 1)))
+
+        cmd = [sys.executable, "-u", "-m", "optcg_opt.cli"]
+        if mode == "multi":
+            raw_leaders = payload.get("leaders") or []
+            if isinstance(raw_leaders, str):
+                leaders = [p.strip().upper() for p in raw_leaders.split(",") if p.strip()]
+            else:
+                leaders = [str(p).strip().upper() for p in raw_leaders if str(p).strip()]
+            if not leaders:
+                raise ValueError("Multi mode requires at least one leader ID.")
+            cmd += [
+                "run-multi",
+                "--leaders",
+                ",".join(leaders),
+                "--dynamic-meta-rounds",
+                str(dynamic_meta_rounds),
+            ]
+        else:
+            leader = str(payload.get("leader") or "").strip().upper()
+            if not leader:
+                raise ValueError("Single mode requires a leader ID.")
+            cmd += ["run", "--leader", leader]
+
+        # Optional custom meta opponents list written cleanly inside work_dir
+        custom_opps = payload.get("custom_meta_opponents")
+        meta_path: Path | None = None
+        if isinstance(custom_opps, list) and custom_opps:
+            cleaned: list[dict[str, Any]] = []
+            for item in custom_opps:
+                if not isinstance(item, dict):
+                    continue
+                opp_id = str(item.get("id") or "").strip()
+                opp_leader = str(item.get("leader") or "").strip().upper()
+                weight = float(item.get("weight", 0.0))
+                if not opp_id or not opp_leader or weight <= 0:
+                    continue
+                entry: dict[str, Any] = {
+                    "id": opp_id,
+                    "name": str(item.get("name") or opp_id),
+                    "leader": opp_leader,
+                    "weight": weight,
+                }
+                if isinstance(item.get("cards"), dict) and item["cards"]:
+                    entry["cards"] = {str(k).upper(): int(v) for k, v in item["cards"].items() if int(v) > 0}
+                cleaned.append(entry)
+            if cleaned:
+                work_dir.mkdir(parents=True, exist_ok=True)
+                meta_path = work_dir / "ui_custom_meta.yaml"
+                meta_path.write_text(
+                    yaml.safe_dump({"opponents": cleaned}, sort_keys=False, allow_unicode=True),
+                    encoding="utf-8",
+                )
+
+        cmd += [
+            "--preset",
+            preset,
+            "--format",
+            fmt,
+            "--objective",
+            objective,
+            "--minimax-alpha",
+            str(minimax_alpha),
+            "--search-mode",
+            search_mode,
+            "--work-dir",
+            str(work_dir),
+            "--artifacts-dir",
+            str(self.artifacts_dir),
+            "--mirror-weight",
+            str(mirror_weight),
+            "--seed",
+            str(seed),
+            "--batch-size",
+            str(batch_size),
+            "--device",
+            str(payload.get("device") or "auto"),
+        ]
+        if meta_path is not None:
+            cmd += ["--meta-config", str(meta_path)]
+        if not include_mirror:
+            cmd.append("--no-mirror")
+
+        constraints = _parse_constraints_payload(payload.get("constraints"))
+        if constraints.locked_cards:
+            cmd += ["--locked-cards", _format_locked_arg(constraints.locked_cards)]
+        if constraints.banned_cards:
+            cmd += ["--banned-cards", _format_csv_arg(constraints.banned_cards)]
+        if constraints.allowed_sets:
+            cmd += ["--allowed-sets", _format_csv_arg(constraints.allowed_sets)]
+        if constraints.max_set_number is not None:
+            cmd += ["--max-set-number", str(constraints.max_set_number)]
+        if constraints.min_2k_counters is not None:
+            cmd += ["--min-2k-counters", str(constraints.min_2k_counters)]
+        if constraints.max_non_counters is not None:
+            cmd += ["--max-non-counters", str(constraints.max_non_counters)]
+
+        return cmd, mode
+
+    def _stream_logs(self, proc: subprocess.Popen[str], log_path: Path) -> None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with log_path.open("a", encoding="utf-8") as lf:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    line = raw.rstrip("\r\n")
+                    lf.write(line + "\n")
+                    lf.flush()
+                    with self._lock:
+                        self._logs.append(line)
+        except OSError:
+            pass
+        finally:
+            rc = proc.wait()
+            with self._lock:
+                self._state["exit_code"] = rc
+                self._state["ended_at"] = time.time()
+                if self._state["status"] == "stopping":
+                    self._state["status"] = "stopped"
+                else:
+                    self._state["status"] = "succeeded" if rc == 0 else "failed"
+                if self._proc is proc:
+                    self._proc = None
+
+    def start(
+        self,
+        payload: dict[str, Any],
+        *,
+        cmd_override: list[str] | None = None,
+    ) -> dict[str, Any]:
+        run_name = str(payload.get("run_name") or "").strip()
+        if not run_name:
+            leader_tag = str(payload.get("leader") or "multi").strip().lower().replace("-", "_")
+            run_name = f"{leader_tag}_{time.strftime('%Y%m%d_%H%M%S')}"
+        if not _is_safe_run_name(run_name):
+            raise ValueError("run_name may contain only letters, digits, '.', '_', '-' (no '..').")
+
+        work_dir = _safe_child_path(self.runs_dir, run_name)
+        if work_dir is None:
+            raise ValueError("Invalid run_name path.")
+
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                raise RuntimeError("An optimization run is already in progress. Stop it before starting a new one.")
+
+            work_dir.mkdir(parents=True, exist_ok=True)
+            if cmd_override is not None:
+                cmd = list(cmd_override)
+                mode = str(payload.get("mode") or "single")
+            else:
+                cmd, mode = self._build_command(payload, work_dir)
+
+            self._logs.clear()
+            env = dict(os.environ)
+            env["PYTHONUNBUFFERED"] = "1"
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+                env=env,
+            )
+            self._proc = proc
+            self._state = {
+                "status": "running",
+                "run_name": run_name,
+                "mode": mode,
+                "work_dir": str(work_dir),
+                "started_at": time.time(),
+                "ended_at": None,
+                "exit_code": None,
+                "cmd": cmd,
+                "error": None,
+            }
+            log_path = work_dir / "ui_run.log"
+            t = threading.Thread(target=self._stream_logs, args=(proc, log_path), daemon=True)
+            self._log_thread = t
+            t.start()
+
+        return self.status()
+
+    def stop(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                return dict(self._state, logs=list(self._logs), stages=[], history=[])
+            self._state["status"] = "stopping"
+            pgid = None
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                pass
+            proc.wait(timeout=2.0)
+
+        if self._log_thread is not None:
+            self._log_thread.join(timeout=2.0)
+        return self.status()
+
+    def _inspect_checkpoints(self, work_dir_str: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not work_dir_str:
+            return [], []
+        work_dir = Path(work_dir_str)
+        ckpt_dir = work_dir / "checkpoints"
+        history: list[dict[str, Any]] = []
+
+        if ckpt_dir.is_dir():
+            s1_ga = _load_json_safe(ckpt_dir / "stage1_ga.json")
+            if s1_ga and isinstance(s1_ga.get("history"), list):
+                history.extend(s1_ga["history"])
+            for p in sorted(ckpt_dir.glob("stage3_ga_c*.json")):
+                s3_ga = _load_json_safe(p)
+                if s3_ga and isinstance(s3_ga.get("history"), list):
+                    history.extend(s3_ga["history"])
+            stages = [
+                {"id": "stage1_screening", "label": "Stage 1 快篩", "done": (ckpt_dir / "stage1_screening.json").is_file()},
+                {"id": "stage1_ga", "label": "Stage 1 演化", "done": (ckpt_dir / "stage1_ga.json").is_file()},
+                {"id": "stage2_ppo", "label": "Stage 2 PPO LoRA", "done": any(ckpt_dir.glob("stage2_ppo_c*.json"))},
+                {"id": "stage3_ga", "label": "Stage 3 精搜演化", "done": any(ckpt_dir.glob("stage3_ga_c*.json"))},
+                {"id": "polish", "label": "貪婪微調 (>2 SE)", "done": (ckpt_dir / "polish.json").is_file()},
+                {"id": "heldout_validation", "label": "獨立種子驗證", "done": (ckpt_dir / "heldout_validation.json").is_file()},
+                {"id": "attribution", "label": "單卡歸因與報表", "done": (ckpt_dir / "attribution.json").is_file() and (work_dir / "reports" / "summary.json").is_file()},
+            ]
+            return stages, history
+
+        # Multi-leader fallback progress
+        multi_state = _load_json_safe(work_dir / "multi_state.json")
+        multi_summary = _load_json_safe(work_dir / "multi_leader_summary.json")
+        if multi_state or multi_summary:
+            completed_rounds = int((multi_state or {}).get("completed_rounds", 0))
+            stages = [
+                {"id": "multi_rounds", "label": f"動態 Meta 輪次 ({completed_rounds})", "done": completed_rounds > 0},
+                {"id": "multi_h2h", "label": "跨領航對戰矩陣", "done": multi_summary is not None},
+                {"id": "multi_dashboard", "label": "多領航儀表板", "done": (work_dir / "multi_leader_dashboard.html").is_file()},
+            ]
+            return stages, history
+        return [], history
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            snap = dict(self._state)
+            logs = list(self._logs)
+        started = snap.get("started_at")
+        ended = snap.get("ended_at")
+        if started is not None:
+            snap["elapsed_s"] = max(0.0, (ended if ended is not None else time.time()) - started)
+        else:
+            snap["elapsed_s"] = 0.0
+        stages, history = self._inspect_checkpoints(snap.get("work_dir"))
+        snap["stages"] = stages
+        snap["history"] = history
+        snap["logs"] = logs
+        return snap
+
+
+class UIContext:
+    """Shared state and cached read-only catalog for the UI HTTP server."""
+
+    def __init__(
+        self,
+        artifacts_dir: Path,
+        runs_dir: Path,
+        *,
+        run_cmd_factory: Any = None,
+    ) -> None:
+        self.artifacts_dir = artifacts_dir.resolve()
+        self.runs_dir = runs_dir.resolve()
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        catalog_path = self.artifacts_dir / "legality-catalog.json"
+        if not catalog_path.is_file():
+            raise FileNotFoundError(f"Missing legality catalog at {catalog_path}")
+        self.catalog = CardCatalog.from_json(catalog_path)
+        self.models_dir = self.artifacts_dir / "models" / "model-v74-ppo"
+        self.run_manager = RunManager(self.artifacts_dir, self.runs_dir)
+        self._run_cmd_factory = run_cmd_factory
+
+    def bootstrap_payload(self) -> dict[str, Any]:
+        leaders: list[dict[str, Any]] = []
+        for card in sorted(self.catalog.cards.values(), key=lambda c: c.card_number):
+            if card.category != "leader":
+                continue
+            if card.card_number.startswith("FIX-") or "Fixture" in card.types:
+                continue
+            ad_path = self.models_dir / f"scorer-adapter-{card.card_number.lower()}.json"
+            default_deck = self.catalog.default_community_deck(card.card_number)
+            leaders.append(
+                {
+                    "cardNumber": card.card_number,
+                    "name": card.name,
+                    "colors": list(card.colors),
+                    "types": list(card.types),
+                    "standardLegal": card.standard_legal,
+                    "banned": card.banned,
+                    "hasAdapter": ad_path.is_file(),
+                    "hasCommunityDeck": default_deck is not None,
+                    "defaultDeck": dict(default_deck.cards) if default_deck is not None else {},
+                }
+            )
+
+        def _load_meta(path: Path) -> list[dict[str, Any]]:
+            if not path.is_file():
+                return []
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            return list(raw.get("opponents") or [])
+
+        presets_raw = yaml.safe_load(DEFAULT_PRESETS_PATH.read_text(encoding="utf-8")) or {}
+        cuda_ok = torch.cuda.is_available()
+        gpu_name = torch.cuda.get_device_name(0) if cuda_ok else "CPU"
+        return {
+            "leaders": leaders,
+            "meta": {
+                "standard": _load_meta(DEFAULT_META_PATH),
+                "extra": _load_meta(DEFAULT_EXTRA_META_PATH),
+            },
+            "presets": presets_raw.get("presets", {}),
+            "device": {"cuda": cuda_ok, "name": gpu_name},
+            "runsDir": str(self.runs_dir),
+            "artifactsDir": str(self.artifacts_dir),
+        }
+
+    def pool_payload(
+        self,
+        leader_id: str,
+        fmt: str = "standard",
+        allowed_sets: list[str] | None = None,
+        max_set_number: int | None = None,
+    ) -> dict[str, Any]:
+        leader = leader_id.strip().upper()
+        fmt_norm = fmt.strip().lower()
+        if fmt_norm not in ("standard", "extra"):
+            raise ValueError(f"Unsupported format: {fmt}")
+        constraints = ConstraintsConfig(
+            allowed_sets=allowed_sets or [],
+            max_set_number=max_set_number,
+        )
+        validator = DeckValidator(self.catalog, constraints=constraints, format_name=fmt_norm)
+        cards = validator.legal_pool(leader)
+        default_deck = self.catalog.default_community_deck(leader)
+        return {
+            "leader": leader,
+            "format": fmt_norm,
+            "count": len(cards),
+            "defaultDeck": dict(default_deck.cards) if default_deck is not None else {},
+            "cards": [
+                {
+                    "cardNumber": c.card_number,
+                    "name": c.name,
+                    "category": c.category,
+                    "cost": c.cost,
+                    "power": c.power,
+                    "counter": c.counter,
+                    "colors": list(c.colors),
+                    "types": list(c.types),
+                    "keywords": list(c.keywords),
+                    "hasTrigger": c.has_trigger,
+                    "copyLimit": c.copy_limit,
+                    "standardLegal": c.standard_legal,
+                }
+                for c in cards
+            ],
+        }
+
+    def validate_deck_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        leader = str(payload.get("leader") or "").strip().upper()
+        fmt = str(payload.get("format") or payload.get("format_name") or "standard").strip().lower()
+        raw_cards = payload.get("cards") or {}
+        if not isinstance(raw_cards, dict):
+            raise TypeError("cards must be an object mapping card ID to quantity.")
+        cards = {str(k).strip().upper(): int(v) for k, v in raw_cards.items() if int(v) > 0}
+        constraints = _parse_constraints_payload(payload.get("constraints"))
+        validator = DeckValidator(self.catalog, constraints=constraints, format_name=fmt)
+        deck = Deck(leader=leader, cards=cards)
+        errors = validator.validate(deck)
+        return {
+            "valid": len(errors) == 0,
+            "errors": errors,
+            "profile": self.catalog.deck_profile(deck),
+            "simText": deck.to_sim_text(),
+        }
+
+    def list_runs_payload(self) -> list[dict[str, Any]]:
+        if not self.runs_dir.is_dir():
+            return []
+        entries: list[tuple[float, dict[str, Any]]] = []
+        for child in self.runs_dir.iterdir():
+            if not child.is_dir() or not _is_safe_run_name(child.name):
+                continue
+            single_sum = _load_json_safe(child / "reports" / "summary.json")
+            multi_sum = _load_json_safe(child / "multi_leader_summary.json")
+            run_cfg = _load_json_safe(child / "run_config.json")
+            if single_sum is None and multi_sum is None and run_cfg is None:
+                continue
+            mtime = child.stat().st_mtime
+            if multi_sum is not None:
+                info: dict[str, Any] = {
+                    "run_name": child.name,
+                    "mode": "multi",
+                    "leaders": [x.get("leader") for x in multi_sum.get("leaders", [])],
+                    "preset": multi_sum.get("preset"),
+                    "format_name": multi_sum.get("format_name", "standard"),
+                    "objective": multi_sum.get("objective", "weighted"),
+                    "has_dashboard": (child / "multi_leader_dashboard.html").is_file(),
+                    "mtime": mtime,
+                }
+            elif single_sum is not None:
+                champ_val = (single_sum.get("validation") or {}).get("champion") or {}
+                info = {
+                    "run_name": child.name,
+                    "mode": "single",
+                    "leader": single_sum.get("leader"),
+                    "leader_name": single_sum.get("leader_name"),
+                    "preset": single_sum.get("preset"),
+                    "format_name": single_sum.get("format_name", "standard"),
+                    "objective": single_sum.get("objective", "weighted"),
+                    "heldout_wr": champ_val.get("weighted_wr"),
+                    "has_dashboard": (child / "reports" / "dashboard.html").is_file(),
+                    "mtime": mtime,
+                }
+            else:
+                info = {
+                    "run_name": child.name,
+                    "mode": "single",
+                    "leader": (run_cfg or {}).get("leader"),
+                    "preset": ((run_cfg or {}).get("preset") or {}).get("name"),
+                    "format_name": (run_cfg or {}).get("format_name", "standard"),
+                    "objective": (run_cfg or {}).get("objective", "weighted"),
+                    "heldout_wr": None,
+                    "has_dashboard": False,
+                    "mtime": mtime,
+                }
+            entries.append((mtime, info))
+        entries.sort(key=lambda pair: -pair[0])
+        return [info for _, info in entries]
+
+    def run_summary_payload(self, run_name: str) -> dict[str, Any] | None:
+        if not _is_safe_run_name(run_name):
+            return None
+        run_dir = _safe_child_path(self.runs_dir, run_name)
+        if run_dir is None or not run_dir.is_dir():
+            return None
+
+        multi_sum = _load_json_safe(run_dir / "multi_leader_summary.json")
+        if multi_sum is not None:
+            return {
+                "run_name": run_name,
+                "mode": "multi",
+                "summary": multi_sum,
+                "has_dashboard": (run_dir / "multi_leader_dashboard.html").is_file(),
+            }
+
+        single_sum = _load_json_safe(run_dir / "reports" / "summary.json")
+        if single_sum is not None:
+            deck_txt_path = run_dir / "reports" / "champion_deck.txt"
+            deck_txt = deck_txt_path.read_text(encoding="utf-8") if deck_txt_path.is_file() else ""
+            replays_dir = run_dir / "reports" / "replays"
+            replay_files = (
+                sorted(p.name for p in replays_dir.iterdir() if p.is_file() and p.suffix == ".jsonl")
+                if replays_dir.is_dir()
+                else []
+            )
+            return {
+                "run_name": run_name,
+                "mode": "single",
+                "summary": single_sum,
+                "champion_deck_text": deck_txt,
+                "replay_files": replay_files,
+                "has_dashboard": (run_dir / "reports" / "dashboard.html").is_file(),
+            }
+        return None
+
+
+def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
+    class OptcgUIHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            # Suppress noisy per-poll HTTP access logs in Colab output
+            return
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_bytes(self, code: int, content_type: str, data: bytes, download_name: str | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            if download_name:
+                self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 2 * 1024 * 1024:
+                raise ValueError("Request body too large.")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise TypeError("Expected JSON object body.")
+            return data
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
+
+            if path == "/" or path == "/index.html":
+                idx = UI_ASSETS_DIR / "index.html"
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", idx.read_bytes())
+                return
+
+            if path.startswith("/assets/"):
+                name = path[len("/assets/") :]
+                ctype = _ALLOWED_ASSETS.get(name)
+                if not ctype:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Asset not found."})
+                    return
+                asset_path = _safe_child_path(UI_ASSETS_DIR, name)
+                if asset_path is None or not asset_path.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Asset missing."})
+                    return
+                self._send_bytes(HTTPStatus.OK, ctype, asset_path.read_bytes())
+                return
+
+            if path == "/api/bootstrap":
+                self._send_json(HTTPStatus.OK, ctx.bootstrap_payload())
+                return
+
+            if path == "/api/pool":
+                leader = (qs.get("leader") or [""])[0]
+                if not leader:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing leader query param."})
+                    return
+                fmt = (qs.get("format") or ["standard"])[0]
+                allowed_raw = (qs.get("allowed_sets") or [""])[0]
+                allowed = [p.strip().upper() for p in allowed_raw.split(",") if p.strip()]
+                max_set_raw = (qs.get("max_set_number") or [""])[0].strip()
+                max_set = int(max_set_raw) if max_set_raw.isdigit() and int(max_set_raw) > 0 else None
+                try:
+                    self._send_json(HTTPStatus.OK, ctx.pool_payload(leader, fmt, allowed, max_set))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/runs/status":
+                self._send_json(HTTPStatus.OK, ctx.run_manager.status())
+                return
+
+            if path == "/api/runs/list":
+                self._send_json(HTTPStatus.OK, {"runs": ctx.list_runs_payload()})
+                return
+
+            # /api/runs/<run_name>/summary | /dashboard | /replays/<filename>
+            if path.startswith("/api/runs/"):
+                rest = path[len("/api/runs/") :].split("/")
+                if len(rest) == 2 and rest[1] == "summary":
+                    run_name = rest[0]
+                    if not _is_safe_run_name(run_name):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid run name."})
+                        return
+                    payload = ctx.run_summary_payload(run_name)
+                    if payload is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Run summary not found."})
+                        return
+                    self._send_json(HTTPStatus.OK, payload)
+                    return
+
+                if len(rest) == 2 and rest[1] == "dashboard":
+                    run_name = rest[0]
+                    if not _is_safe_run_name(run_name):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid run name."})
+                        return
+                    run_dir = _safe_child_path(ctx.runs_dir, run_name)
+                    if run_dir is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid path."})
+                        return
+                    for candidate in (
+                        run_dir / "multi_leader_dashboard.html",
+                        run_dir / "reports" / "dashboard.html",
+                    ):
+                        if candidate.is_file():
+                            self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", candidate.read_bytes())
+                            return
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Dashboard HTML not found."})
+                    return
+
+                if len(rest) == 3 and rest[1] == "replays":
+                    run_name, filename = rest[0], rest[2]
+                    if not _is_safe_run_name(run_name) or not _SAFE_FILENAME_RE.match(filename) or ".." in filename:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid replay path."})
+                        return
+                    replay_path = _safe_child_path(ctx.runs_dir, run_name, "reports", "replays", filename)
+                    if replay_path is None or not replay_path.is_file():
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Replay file not found."})
+                        return
+                    ctype = mimetypes.guess_type(filename)[0] or "application/x-ndjson"
+                    self._send_bytes(HTTPStatus.OK, ctype, replay_path.read_bytes(), download_name=filename)
+                    return
+
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid runs endpoint."})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            try:
+                body = self._read_json_body()
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/validate-deck":
+                try:
+                    self._send_json(HTTPStatus.OK, ctx.validate_deck_payload(body))
+                except (ValueError, TypeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/runs/start":
+                try:
+                    cmd_override = ctx._run_cmd_factory(body) if ctx._run_cmd_factory else None
+                    st = ctx.run_manager.start(body, cmd_override=cmd_override)
+                    self._send_json(HTTPStatus.ACCEPTED, st)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+
+            if path == "/api/runs/stop":
+                self._send_json(HTTPStatus.OK, ctx.run_manager.stop())
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+
+    return OptcgUIHandler
+
+
+def create_ui_server(
+    artifacts_dir: str | Path,
+    runs_dir: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 7860,
+    run_cmd_factory: Any = None,
+) -> ThreadingHTTPServer:
+    """Create a configured stdlib ThreadingHTTPServer serving the OPTCG Deck Optimizer UI."""
+    ctx = UIContext(Path(artifacts_dir), Path(runs_dir), run_cmd_factory=run_cmd_factory)
+    handler = _make_handler(ctx)
+    server = ThreadingHTTPServer((host, int(port)), handler)
+    server.daemon_threads = True
+    server.ui_context = ctx  # type: ignore[attr-defined]
+    return server
+
+
+def launch_colab_ui(
+    artifacts_dir: str | Path,
+    runs_dir: str | Path,
+    *,
+    port: int = 7860,
+    height: int = 920,
+    open_in_window: bool = False,
+) -> ThreadingHTTPServer:
+    """Start the UI server in a background thread and display it inside Google Colab."""
+    global _ACTIVE_COLAB_SERVER
+    if _ACTIVE_COLAB_SERVER is not None:
+        try:
+            ctx = getattr(_ACTIVE_COLAB_SERVER, "ui_context", None)
+            if ctx is not None:
+                ctx.run_manager.stop()
+            _ACTIVE_COLAB_SERVER.shutdown()
+            _ACTIVE_COLAB_SERVER.server_close()
+        except OSError:
+            pass
+        _ACTIVE_COLAB_SERVER = None
+
+    server = create_ui_server(artifacts_dir, runs_dir, host="127.0.0.1", port=port)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    _ACTIVE_COLAB_SERVER = server
+
+    try:
+        from google.colab import output  # type: ignore[import-not-found]
+
+        if open_in_window:
+            output.serve_kernel_port_as_window(port)
+        else:
+            output.serve_kernel_port_as_iframe(port, height=str(height))
+    except ImportError:
+        print(f"OPTCG Deck Studio running at http://127.0.0.1:{server.server_address[1]}")
+    return server

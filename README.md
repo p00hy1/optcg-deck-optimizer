@@ -21,7 +21,7 @@ A general-purpose, Google Colab Pro/Pro+ (L4 / A100) AI optimizer that discovers
 
 1. Click **Open In Colab** above.
 2. Select **L4** or **A100** GPU (`Runtime → Change runtime type`).
-3. Run cells 1–6. Defaults target **Saint Gunko (`OP18-060`)** with preset `standard`, `hybrid_bandit`, and **Mirror Match enabled (12%)**; toggle `MODE = "multi"` or `FORMAT = "extra"` directly in Cell 4.
+3. Run cells 1–3, then run **Cell 3B** to open **OPTCG Deck Studio** (zero-dependency interactive Web UI right inside Colab for picking Leaders, tuning Meta weights, inspecting the legal card pool, launching/stopping runs, monitoring progress live, and browsing results/replays). Alternatively, skip Cell 3B and run Cells 4–6 for headless form-based runs.
 
 ## Output Deliverables (`<work_dir>/reports/` & `<work_dir>/`)
 
@@ -40,25 +40,28 @@ A general-purpose, Google Colab Pro/Pro+ (L4 / A100) AI optimizer that discovers
 | `standard` | ~2–4 hours | Full search + 1 PPO/LoRA co-evolution cycle |
 | `deep` | ~6–12 hours | Wide population + 2 PPO/LoRA co-evolution cycles + 400 held-out seeds |
 
-## Local CLI Usage
+## Local CLI & Web UI Usage
 
 ```bash
 # 1. Build/cache patched Rust engine + model-v74-ppo
 python scripts/setup_engine.py --cache-dir .cache/artifacts
 
-# 2. Verify PyTorch <-> Rust parity
+# 2. Launch the interactive OPTCG Deck Studio Web UI (zero extra deps)
+optcg-opt ui --artifacts-dir .cache/artifacts --runs-dir runs --port 7860
+
+# 3. Verify PyTorch <-> Rust parity
 optcg-opt parity-check --artifacts-dir .cache/artifacts --leader OP18-060
 
-# 3. Validate a decklist
+# 4. Validate a decklist
 optcg-opt validate-deck --artifacts-dir .cache/artifacts --deck-file my_deck.txt
 
-# 4. Run single-leader optimization (auto-resumes from --work-dir)
+# 5. Run single-leader optimization (auto-resumes from --work-dir)
 optcg-opt run --leader OP18-060 --preset standard \
   --format standard --search-mode hybrid_bandit \
   --objective minimax_blend --minimax-alpha 0.25 \
   --artifacts-dir .cache/artifacts --work-dir runs/op18_060
 
-# 5. Run multi-leader dynamic meta optimization (Extra format + set cap)
+# 6. Run multi-leader dynamic meta optimization (Extra format + set cap)
 optcg-opt run-multi --leaders OP18-060,OP18-021,OP13-004 \
   --dynamic-meta-rounds 2 --format extra --max-set-number 18 \
   --preset quick --artifacts-dir .cache/artifacts --work-dir runs/multi_extra
