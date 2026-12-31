@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import copy
+import gc
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +21,7 @@ from .model import (
     CompactScorerPyTorch,
     LoadedPackMeta,
     add_lora_to_model,
+    autocast_bfloat16_enabled,
     collate_decisions,
     export_lora_adapter,
     load_compact_pack,
@@ -126,19 +127,47 @@ def _collect_rollout(
     rng: np.random.Generator,
     seed_prefix: str,
 ) -> tuple[list[PPOTrajectorySample], dict[str, float]]:
-    opp_weights = np.array([max(0.0, o.weight) for o in opponents], dtype=np.float64)
-    opp_weights = opp_weights / opp_weights.sum() if opp_weights.sum() > 0 else np.full(len(opponents), 1.0 / len(opponents))
+    if not decks or not opponents or target_decisions <= 0:
+        return [], {
+            "decisions": 0.0,
+            "games_finished": 0.0,
+            "games_truncated": 0.0,
+            "rollout_wr": 0.0,
+        }
 
-    for opp in opponents:
-        evaluator.get_specialist(opp.leader)
+    opp_weights = np.array(
+        [
+            float(o.weight) if (math.isfinite(float(o.weight)) and float(o.weight) > 0.0) else 0.0
+            for o in opponents
+        ],
+        dtype=np.float64,
+    )
+    w_sum = float(opp_weights.sum())
+    opp_weights = (
+        opp_weights / w_sum
+        if (math.isfinite(w_sum) and w_sum > 0.0)
+        else np.full(len(opponents), 1.0 / len(opponents))
+    )
 
     next_slot_id = 1
+    batch_slots = max(1, int(games_per_batch))
+    max_spawned_games = max(batch_slots * 4, int(target_decisions))
     active_jobs: dict[int, dict[str, Any]] = {}
     trajectories: dict[int, list[dict[str, Any]]] = {}
     samples: list[PPOTrajectorySample] = []
     wins = 0
     losses = 0
     truncated = 0
+
+    def _safe_sample_action(probs: np.ndarray) -> tuple[int, float]:
+        p = probs.astype(np.float64)
+        p_sum = float(p.sum())
+        if not np.isfinite(p_sum) or p_sum <= 0.0:
+            p = np.full((len(p),), 1.0 / max(1, len(p)), dtype=np.float64)
+        else:
+            p = p / p_sum
+        act = int(rng.choice(len(p), p=p))
+        return act, float(math.log(max(p[act], 1e-12)))
 
     def _new_spec() -> dict[str, Any]:
         nonlocal next_slot_id
@@ -214,14 +243,28 @@ def _collect_rollout(
             )
 
     active_obs: dict[int, dict[str, Any]] = {}
-    init_specs = [_new_spec() for _ in range(max(1, games_per_batch))]
-    for res in env.reset(init_specs):
-        if "error" in res:
-            raise RuntimeError(f"PPO rollout reset error: {res['error']}")
-        if res["done"]:
-            _finish_slot(res["id"], res)
-        else:
-            active_obs[res["id"]] = res
+
+    def _fill_slots(limit_new: int | None = None) -> None:
+        remaining = max_spawned_games - (next_slot_id - 1)
+        if remaining <= 0 or len(samples) >= target_decisions:
+            return
+        want = batch_slots - len(active_jobs)
+        if limit_new is not None:
+            want = min(want, limit_new)
+        want = min(want, remaining)
+        while want > 0 and len(samples) < target_decisions:
+            specs = [_new_spec() for _ in range(want)]
+            for res in env.reset(specs):
+                if "error" in res:
+                    raise RuntimeError(f"PPO rollout reset error: {res['error']}")
+                if res["done"]:
+                    _finish_slot(res["id"], res)
+                else:
+                    active_obs[res["id"]] = res
+            remaining = max_spawned_games - (next_slot_id - 1)
+            want = min(batch_slots - len(active_jobs), remaining)
+
+    _fill_slots()
 
     while len(samples) < target_decisions and active_obs:
         learner_items: list[tuple[int, dict[str, Any]]] = []
@@ -249,10 +292,7 @@ def _collect_rollout(
                 use_amp=evaluator.use_amp,
             )
             for (sid, obs), probs, val in zip(learner_items, probs_list, vals):
-                p = probs.astype(np.float64)
-                p = p / p.sum() if p.sum() > 0 else np.full_like(p, 1.0 / len(p))
-                act = int(rng.choice(len(p), p=p))
-                lp = float(math.log(max(p[act], 1e-12)))
+                act, lp = _safe_sample_action(probs)
                 chosen[sid] = act
                 # Deep-copy compact numpy arrays so buffer reuse never mutates samples
                 comp = obs["compact"]
@@ -282,11 +322,13 @@ def _collect_rollout(
                 use_amp=evaluator.use_amp,
             )
             for (sid, _), probs in zip(league_items, probs_list):
-                p = probs.astype(np.float64)
-                p = p / p.sum() if p.sum() > 0 else np.full_like(p, 1.0 / len(p))
-                chosen[sid] = int(rng.choice(len(p), p=p))
+                chosen[sid], _ = _safe_sample_action(probs)
 
-        for opp_key, items in opp_groups.items():
+        ordered_opp_keys = sorted(
+            opp_groups.keys(), key=lambda k: 0 if k in evaluator._specialist_cache else 1
+        )
+        for opp_key in ordered_opp_keys:
+            items = opp_groups[opp_key]
             om, ometa = evaluator.get_specialist(opp_key)
             probs_list, _ = score_decisions_batch(
                 om,
@@ -297,30 +339,25 @@ def _collect_rollout(
                 use_amp=evaluator.use_amp,
             )
             for (sid, _), probs in zip(items, probs_list):
-                p = probs.astype(np.float64)
-                p = p / p.sum() if p.sum() > 0 else np.full_like(p, 1.0 / len(p))
-                chosen[sid] = int(rng.choice(len(p), p=p))
+                chosen[sid], _ = _safe_sample_action(probs)
 
         active_obs.clear()
         step_results = env.step_fast(chosen)
-        repl_specs: list[dict[str, Any]] = []
+        finished_count = 0
         for res in step_results:
             if "error" in res:
                 raise RuntimeError(f"PPO rollout step error: {res['error']}")
             if res["done"]:
                 _finish_slot(res["id"], res)
-                if len(samples) < target_decisions:
-                    repl_specs.append(_new_spec())
+                finished_count += 1
             else:
                 active_obs[res["id"]] = res
-        if repl_specs:
-            for res in env.reset(repl_specs):
-                if "error" in res:
-                    raise RuntimeError(f"PPO rollout repl reset error: {res['error']}")
-                if res["done"]:
-                    _finish_slot(res["id"], res)
-                else:
-                    active_obs[res["id"]] = res
+        if finished_count > 0 and len(samples) < target_decisions:
+            _fill_slots()
+
+    trajectories.clear()
+    active_obs.clear()
+    active_jobs.clear()
 
     total_finished = wins + losses
     stats = {
@@ -350,10 +387,14 @@ def ppo_update_epoch(
     advs = np.asarray([s.advantage for s in samples], dtype=np.float32)
     adv_mean = float(advs.mean())
     adv_std = float(advs.std())
-    norm_advs = (advs - adv_mean) / (adv_std + 1e-8)
+    if not math.isfinite(adv_std) or adv_std < 1e-8:
+        norm_advs = np.zeros_like(advs, dtype=np.float32)
+    else:
+        norm_advs = (advs - adv_mean) / (adv_std + 1e-8)
 
     order = rng.permutation(len(samples))
     trainable_params = [p for p in model.parameters() if p.requires_grad]
+    amp_enabled = autocast_bfloat16_enabled(device, use_amp)
 
     model.train()
     mb_size = max(1, min(cfg.minibatch, len(samples)))
@@ -365,75 +406,88 @@ def ppo_update_epoch(
     tot_kl = 0.0
     mb_count = 0
 
-    for mb_start in range(0, len(order), mb_size):
-        mb_idx = order[mb_start : mb_start + mb_size]
-        optimizer.zero_grad(set_to_none=True)
-        mb_n = len(mb_idx)
-        mb_pol = 0.0
-        mb_val = 0.0
-        mb_ent = 0.0
-        mb_kl = 0.0
+    try:
+        for mb_start in range(0, len(order), mb_size):
+            mb_idx = order[mb_start : mb_start + mb_size]
+            optimizer.zero_grad(set_to_none=True)
+            mb_n = len(mb_idx)
+            mb_pol = 0.0
+            mb_val = 0.0
+            mb_ent = 0.0
+            mb_kl = 0.0
 
-        for u_start in range(0, mb_n, micro_size):
-            u_idx = mb_idx[u_start : u_start + micro_size]
-            scale_w = len(u_idx) / mb_n
-            sub = [samples[int(i)] for i in u_idx]
-            batch = collate_decisions(
-                [s.decision for s in sub],
-                device=device,
-                expected_globs=model.globs,
-                expected_card_nums=model.card_nums,
-                expected_opts=model.opts,
-                play_payoff=meta.play_payoff,
-            )
-            act_t = torch.tensor([s.action for s in sub], dtype=torch.long, device=device)
-            old_lp_t = torch.tensor([s.old_log_prob for s in sub], dtype=torch.float32, device=device)
-            adv_t = torch.tensor([norm_advs[int(i)] for i in u_idx], dtype=torch.float32, device=device)
-            ret_t = torch.tensor([s.ret for s in sub], dtype=torch.float32, device=device)
+            for u_start in range(0, mb_n, micro_size):
+                u_idx = mb_idx[u_start : u_start + micro_size]
+                scale_w = len(u_idx) / mb_n
+                sub = [samples[int(i)] for i in u_idx]
+                batch = collate_decisions(
+                    [s.decision for s in sub],
+                    device=device,
+                    expected_globs=model.globs,
+                    expected_card_nums=model.card_nums,
+                    expected_opts=model.opts,
+                    play_payoff=meta.play_payoff,
+                )
+                act_t = torch.tensor([s.action for s in sub], dtype=torch.long, device=device)
+                old_lp_t = torch.tensor(
+                    [s.old_log_prob for s in sub], dtype=torch.float32, device=device
+                )
+                adv_t = torch.tensor(
+                    [norm_advs[int(i)] for i in u_idx], dtype=torch.float32, device=device
+                )
+                ret_t = torch.tensor([s.ret for s in sub], dtype=torch.float32, device=device)
 
-            if use_amp:
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                if amp_enabled:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        logits, values = model(batch)
+                else:
                     logits, values = model(batch)
-            else:
-                logits, values = model(batch)
 
-            logits_f = logits.float()
-            values_f = values.float()
-            log_probs_all = F.log_softmax(logits_f, dim=-1)
-            probs_all = torch.exp(log_probs_all) * batch["option_mask"].float()
-            # Avoid 0 * -inf NaN on masked options
-            safe_lp = torch.where(batch["option_mask"], log_probs_all, torch.zeros_like(log_probs_all))
-            entropy = -(probs_all * safe_lp).sum(dim=-1).mean()
+                logits_f = logits.float()
+                values_f = values.float()
+                log_probs_all = F.log_softmax(logits_f, dim=-1)
+                probs_all = torch.exp(log_probs_all) * batch["option_mask"].float()
+                # Avoid 0 * -inf NaN on masked options
+                safe_lp = torch.where(
+                    batch["option_mask"], log_probs_all, torch.zeros_like(log_probs_all)
+                )
+                entropy = -(probs_all * safe_lp).sum(dim=-1).mean()
 
-            new_lp = log_probs_all.gather(1, act_t.unsqueeze(1)).squeeze(1)
-            log_ratio = new_lp - old_lp_t
-            ratio = torch.exp(torch.clamp(log_ratio, -20.0, 20.0))
-            surr1 = ratio * adv_t
-            surr2 = torch.clamp(ratio, 1.0 - cfg.clip, 1.0 + cfg.clip) * adv_t
-            policy_loss = -torch.minimum(surr1, surr2).mean()
-            value_loss = 0.5 * ((values_f - ret_t) ** 2).mean()
-            loss = (policy_loss + cfg.value_coef * value_loss - cfg.entropy_coef * entropy) * scale_w
-            loss.backward()
+                new_lp = log_probs_all.gather(1, act_t.unsqueeze(1)).squeeze(1)
+                log_ratio = new_lp - old_lp_t
+                ratio = torch.exp(torch.clamp(log_ratio, -20.0, 20.0))
+                surr1 = ratio * adv_t
+                surr2 = torch.clamp(ratio, 1.0 - cfg.clip, 1.0 + cfg.clip) * adv_t
+                policy_loss = -torch.minimum(surr1, surr2).mean()
+                value_loss = 0.5 * ((values_f - ret_t) ** 2).mean()
+                loss = (
+                    policy_loss + cfg.value_coef * value_loss - cfg.entropy_coef * entropy
+                ) * scale_w
+                loss.backward()
 
-            with torch.no_grad():
-                approx_kl = ((ratio - 1.0) - log_ratio).mean()
-            mb_pol += float(policy_loss.item()) * scale_w
-            mb_val += float(value_loss.item()) * scale_w
-            mb_ent += float(entropy.item()) * scale_w
-            mb_kl += float(approx_kl.item()) * scale_w
+                with torch.no_grad():
+                    approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                mb_pol += float(policy_loss.item()) * scale_w
+                mb_val += float(value_loss.item()) * scale_w
+                mb_ent += float(entropy.item()) * scale_w
+                mb_kl += float(approx_kl.item()) * scale_w
+                del batch, logits, values, loss
 
-        torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
-        optimizer.step()
+            if trainable_params:
+                torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
+                optimizer.step()
 
-        tot_pol += mb_pol
-        tot_val += mb_val
-        tot_ent += mb_ent
-        tot_kl += mb_kl
-        mb_count += 1
-        if cfg.target_kl > 0 and mb_kl > 1.5 * cfg.target_kl:
-            break
+            tot_pol += mb_pol
+            tot_val += mb_val
+            tot_ent += mb_ent
+            tot_kl += mb_kl
+            mb_count += 1
+            if cfg.target_kl > 0 and mb_kl > 1.5 * cfg.target_kl:
+                break
+    finally:
+        optimizer.zero_grad(set_to_none=True)
+        model.eval()
 
-    model.eval()
     denom = max(1, mb_count)
     return {
         "policy_loss": tot_pol / denom,
@@ -456,147 +510,203 @@ def train_ppo_lora_pilot(
     rng_seed: int = 42,
 ) -> dict[str, Any]:
     """Fine-tune a PyTorch LoRA pilot on `candidate_decks` with regression guard."""
+    if not candidate_decks:
+        raise ValueError("candidate_decks must be non-empty.")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     device = evaluator.device
     use_amp = evaluator.use_amp
     rng = np.random.default_rng(rng_seed)
 
-    # Keep frozen reference copy for regression guard
-    ref_model, ref_meta = evaluator.get_specialist(leader_id)
-    if init_adapter_path is not None and init_adapter_path.is_file():
-        ref_model, ref_meta = load_compact_pack(
+    ref_model: CompactScorerPyTorch | None = None
+    ref_meta: LoadedPackMeta | None = None
+    owns_ref = False
+    model: CompactScorerPyTorch | None = None
+    meta: LoadedPackMeta | None = None
+    trainable: list[torch.nn.Parameter] | None = None
+    optimizer: torch.optim.Optimizer | None = None
+    league_snapshot: tuple[CompactScorerPyTorch, LoadedPackMeta] | None = None
+    samples: list[PPOTrajectorySample] = []
+
+    try:
+        # Keep an isolated frozen reference copy (never alias an evictable specialist cache entry).
+        if init_adapter_path is not None and init_adapter_path.is_file():
+            ref_model, ref_meta = load_compact_pack(
+                evaluator.base_pack_path,
+                init_adapter_path,
+                device=device,
+                env_card_rows=evaluator.env_card_rows,
+            )
+            owns_ref = True
+        else:
+            existing_ad = evaluator.adapter_path_for(leader_id)
+            if existing_ad is not None:
+                ref_model, ref_meta = load_compact_pack(
+                    evaluator.base_pack_path,
+                    existing_ad,
+                    device=device,
+                    env_card_rows=evaluator.env_card_rows,
+                )
+                owns_ref = True
+            else:
+                ref_model, ref_meta = evaluator.base_model, evaluator.base_meta
+                owns_ref = False
+        ref_model.eval()
+        league_snapshot = (ref_model, ref_meta)
+
+        model, meta = build_trainable_pilot(
             evaluator.base_pack_path,
             init_adapter_path,
+            evaluator.env_card_rows,
             device=device,
-            env_card_rows=evaluator.env_card_rows,
+            rank=cfg.rank,
+            alpha=cfg.alpha,
         )
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        if not trainable:
+            raise RuntimeError("No trainable LoRA parameters found.")
 
-    model, meta = build_trainable_pilot(
-        evaluator.base_pack_path,
-        init_adapter_path,
-        evaluator.env_card_rows,
-        device=device,
-        rank=cfg.rank,
-        alpha=cfg.alpha,
-    )
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    if not trainable:
-        raise RuntimeError("No trainable LoRA parameters found.")
+        optimizer = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=0.0)
 
-    optimizer = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=0.0)
-    league_snapshot = (copy.deepcopy(ref_model).eval(), ref_meta)
+        iter_logs: list[dict[str, Any]] = []
+        for it in range(cfg.iterations):
+            frac = it / max(1, cfg.iterations - 1) if cfg.iterations > 1 else 1.0
+            lr = cfg.lr + (cfg.lr_final - cfg.lr) * frac
+            for pg in optimizer.param_groups:
+                pg["lr"] = lr
 
-    iter_logs: list[dict[str, Any]] = []
-    for it in range(cfg.iterations):
-        frac = it / max(1, cfg.iterations - 1) if cfg.iterations > 1 else 1.0
-        lr = cfg.lr + (cfg.lr_final - cfg.lr) * frac
-        for pg in optimizer.param_groups:
-            pg["lr"] = lr
-
-        samples, r_stats = _collect_rollout(
-            env,
-            evaluator,
-            model,
-            meta,
-            league_snapshot,
-            candidate_decks,
-            evaluator.meta_opponents,
-            target_decisions=cfg.decisions_per_iter,
-            games_per_batch=cfg.games_per_batch,
-            league_prob=cfg.league_prob,
-            gamma=cfg.gamma,
-            lam=cfg.lam,
-            rng=rng,
-            seed_prefix=f"{seed_prefix}-it{it}",
-        )
-        last_metrics: dict[str, float] = {}
-        for _ in range(cfg.ppo_epochs):
-            last_metrics = ppo_update_epoch(
+            samples, r_stats = _collect_rollout(
+                env,
+                evaluator,
                 model,
                 meta,
-                optimizer,
-                samples,
-                cfg,
-                device=device,
+                league_snapshot,
+                candidate_decks,
+                evaluator.meta_opponents,
+                target_decisions=cfg.decisions_per_iter,
+                games_per_batch=cfg.games_per_batch,
+                league_prob=cfg.league_prob,
+                gamma=cfg.gamma,
+                lam=cfg.lam,
                 rng=rng,
-                use_amp=use_amp,
+                seed_prefix=f"{seed_prefix}-it{it}",
             )
-            if cfg.target_kl > 0 and last_metrics["approx_kl"] > 1.5 * cfg.target_kl:
-                break
+            last_metrics: dict[str, float] = {
+                "policy_loss": 0.0,
+                "value_loss": 0.0,
+                "entropy": 0.0,
+                "approx_kl": 0.0,
+            }
+            if samples:
+                for _ in range(cfg.ppo_epochs):
+                    last_metrics = ppo_update_epoch(
+                        model,
+                        meta,
+                        optimizer,
+                        samples,
+                        cfg,
+                        device=device,
+                        rng=rng,
+                        use_amp=use_amp,
+                    )
+                    if cfg.target_kl > 0 and last_metrics["approx_kl"] > 1.5 * cfg.target_kl:
+                        break
+            samples.clear()
 
-        log_entry = {"iter": it, "lr": lr, **r_stats, **last_metrics}
-        iter_logs.append(log_entry)
-        print(
-            f"[ppo-lora] iter {it + 1}/{cfg.iterations} lr={lr:.2e} "
-            f"rollout_wr={r_stats['rollout_wr']:.3f} dec={int(r_stats['decisions'])} "
-            f"kl={last_metrics.get('approx_kl', 0.0):.4f}",
-            flush=True,
+            log_entry = {"iter": it, "lr": lr, **r_stats, **last_metrics}
+            iter_logs.append(log_entry)
+            print(
+                f"[ppo-lora] iter {it + 1}/{cfg.iterations} lr={lr:.2e} "
+                f"rollout_wr={r_stats['rollout_wr']:.3f} dec={int(r_stats['decisions'])} "
+                f"kl={last_metrics.get('approx_kl', 0.0):.4f}",
+                flush=True,
+            )
+
+        # Save candidate LoRA state & export adapter JSON
+        cand_pt = out_dir / f"lora-{leader_id.lower()}-candidate.pt"
+        torch.save(lora_state_dict(model), cand_pt)
+        cand_adapter = out_dir / f"scorer-adapter-{leader_id.lower()}-candidate.json"
+        anchor_deck = candidate_decks[0]
+        export_lora_adapter(
+            model,
+            meta,
+            anchor_deck.short_id(),
+            anchor_deck.leader,
+            anchor_deck.cards,
+            cand_adapter,
+            source=f"optcg-deck-optimizer:{seed_prefix}",
         )
 
-    # Save candidate LoRA state & export adapter JSON
-    cand_pt = out_dir / f"lora-{leader_id.lower()}-candidate.pt"
-    torch.save(lora_state_dict(model), cand_pt)
-    cand_adapter = out_dir / f"scorer-adapter-{leader_id.lower()}-candidate.json"
-    anchor_deck = candidate_decks[0]
-    export_lora_adapter(
-        model,
-        meta,
-        anchor_deck.short_id(),
-        anchor_deck.leader,
-        anchor_deck.cards,
-        cand_adapter,
-        source=f"optcg-deck-optimizer:{seed_prefix}",
-    )
+        # Release optimizer states before guard evaluation to lower peak VRAM
+        optimizer.zero_grad(set_to_none=True)
+        del optimizer
+        optimizer = None
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-    # Regression guard: compare candidate pilot vs reference pilot on identical paired seeds
-    eval_prefix = f"{seed_prefix}-guard"
-    new_evals = evaluator.evaluate_many(
-        candidate_decks,
-        cfg.eval_seeds,
-        eval_prefix,
-        candidate_model=model,
-        candidate_meta=meta,
-    )
-    old_evals = evaluator.evaluate_many(
-        candidate_decks,
-        cfg.eval_seeds,
-        eval_prefix,
-        candidate_model=ref_model,
-        candidate_meta=ref_meta,
-    )
-    merged_new: dict[str, int] = {}
-    merged_old: dict[str, int] = {}
-    for idx, (nr, or_) in enumerate(zip(new_evals, old_evals)):
-        for k, v in nr.per_game_outcomes.items():
-            merged_new[f"d{idx}|{k}"] = v
-        for k, v in or_.per_game_outcomes.items():
-            merged_old[f"d{idx}|{k}"] = v
-    diff = paired_difference(merged_new, merged_old)
-    promoted = diff.delta >= 0.0
-
-    promoted_adapter_path: str | None = None
-    if promoted:
-        final_adapter = out_dir / f"scorer-adapter-{leader_id.lower()}.json"
-        final_adapter.write_bytes(cand_adapter.read_bytes())
-        promoted_adapter_path = str(final_adapter)
-        print(
-            f"[ppo-lora] PROMOTED new LoRA pilot (Δ={diff.delta:+.4f} ± {diff.se:.4f}, z={diff.z_score:.2f})",
-            flush=True,
+        # Regression guard: compare candidate pilot vs reference pilot on identical paired seeds
+        eval_prefix = f"{seed_prefix}-guard"
+        new_evals = evaluator.evaluate_many(
+            candidate_decks,
+            cfg.eval_seeds,
+            eval_prefix,
+            candidate_model=model,
+            candidate_meta=meta,
         )
-    else:
-        print(
-            f"[ppo-lora] KEPT previous pilot (new Δ={diff.delta:+.4f} ± {diff.se:.4f}, z={diff.z_score:.2f})",
-            flush=True,
+        old_evals = evaluator.evaluate_many(
+            candidate_decks,
+            cfg.eval_seeds,
+            eval_prefix,
+            candidate_model=ref_model,
+            candidate_meta=ref_meta,
         )
+        merged_new: dict[str, int] = {}
+        merged_old: dict[str, int] = {}
+        for idx, (nr, or_) in enumerate(zip(new_evals, old_evals)):
+            for k, v in nr.per_game_outcomes.items():
+                merged_new[f"d{idx}|{k}"] = v
+            for k, v in or_.per_game_outcomes.items():
+                merged_old[f"d{idx}|{k}"] = v
+        diff = paired_difference(merged_new, merged_old)
+        promoted = diff.delta >= 0.0
 
-    return {
-        "promoted": promoted,
-        "promoted_adapter_path": promoted_adapter_path,
-        "candidate_adapter_path": str(cand_adapter),
-        "candidate_pt_path": str(cand_pt),
-        "pilot_delta_wr": diff.delta,
-        "pilot_delta_se": diff.se,
-        "pilot_delta_z": diff.z_score,
-        "pilot_pairs": diff.n_pairs,
-        "iterations": iter_logs,
-    }
+        promoted_adapter_path: str | None = None
+        if promoted:
+            final_adapter = out_dir / f"scorer-adapter-{leader_id.lower()}.json"
+            tmp_final = final_adapter.with_suffix(final_adapter.suffix + ".tmp")
+            tmp_final.write_bytes(cand_adapter.read_bytes())
+            tmp_final.replace(final_adapter)
+            promoted_adapter_path = str(final_adapter)
+            print(
+                f"[ppo-lora] PROMOTED new LoRA pilot (Δ={diff.delta:+.4f} ± {diff.se:.4f}, z={diff.z_score:.2f})",
+                flush=True,
+            )
+        else:
+            print(
+                f"[ppo-lora] KEPT previous pilot (new Δ={diff.delta:+.4f} ± {diff.se:.4f}, z={diff.z_score:.2f})",
+                flush=True,
+            )
+
+        return {
+            "promoted": promoted,
+            "promoted_adapter_path": promoted_adapter_path,
+            "candidate_adapter_path": str(cand_adapter),
+            "candidate_pt_path": str(cand_pt),
+            "pilot_delta_wr": diff.delta,
+            "pilot_delta_se": diff.se,
+            "pilot_delta_z": diff.z_score,
+            "pilot_pairs": diff.n_pairs,
+            "iterations": iter_logs,
+        }
+    finally:
+        samples.clear()
+        del samples
+        if optimizer is not None:
+            optimizer.zero_grad(set_to_none=True)
+            del optimizer
+        del league_snapshot, trainable, model, meta
+        if owns_ref:
+            del ref_model, ref_meta
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()

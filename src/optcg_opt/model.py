@@ -86,6 +86,16 @@ def resolve_device(device: str | torch.device = "auto") -> torch.device:
     return torch.device(device)
 
 
+def autocast_bfloat16_enabled(device: torch.device, use_amp: bool) -> bool:
+    """Return True only when CUDA bfloat16 autocast is genuinely supported."""
+    return bool(
+        use_amp
+        and device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.is_bf16_supported()
+    )
+
+
 class CompactLinear(nn.Module):
     """Linear layer matching MLX `Linear` with optional low-rank LoRA branch."""
 
@@ -299,21 +309,33 @@ class CompactScorerPyTorch(nn.Module):
         was exported, avoiding shifted indices across unrelated cards.
         """
         pack_index = {cid: i for i, cid in enumerate(pack_cards)}
-        size = (max(env_card_rows.values(), default=-1) + 1) + 1  # extra sentinel slot
+        for cid, env_idx in env_card_rows.items():
+            if int(env_idx) < 0:
+                raise ValueError(f"Negative env card row index for {cid!r}: {env_idx}")
+        size = (max((int(v) for v in env_card_rows.values()), default=-1) + 1) + 1  # sentinel slot
         table = torch.full((size,), self.unknown, dtype=torch.long, device=self.card.weight.device)
         for cid, env_idx in env_card_rows.items():
             table[int(env_idx)] = pack_index.get(cid, self.unknown)
         self.register_buffer("env_to_pack", table, persistent=False)
 
     def _card(self, rows: torch.Tensor) -> torch.Tensor:
-        if self.env_to_pack is not None:
-            sentinel = self.env_to_pack.shape[0] - 1
-            idx = torch.where(
-                (rows < 0) | (rows >= sentinel),
-                torch.full_like(rows, sentinel),
-                rows,
-            ).long()
-            r = self.env_to_pack[idx]
+        target_dev = self.card.weight.device
+        if rows.device != target_dev:
+            rows = rows.to(target_dev)
+        table = self.env_to_pack
+        if table is not None:
+            if table.shape[0] == 0:
+                r = torch.full_like(rows, self.unknown, dtype=torch.long, device=target_dev)
+            else:
+                if table.device != target_dev:
+                    table = table.to(target_dev)
+                sentinel = table.shape[0] - 1
+                idx = torch.where(
+                    (rows < 0) | (rows >= sentinel),
+                    torch.full_like(rows, sentinel),
+                    rows,
+                ).long()
+                r = table[idx]
         else:
             r = torch.where(
                 (rows < 0) | (rows >= self.unknown),
@@ -429,21 +451,32 @@ class CompactScorerPyTorch(nn.Module):
             ],
             dim=1,
         )
+        mask_val = -1e4 if x.dtype == torch.float16 else -1e9
         attn_mask = torch.where(
             keep,
             torch.zeros((), dtype=x.dtype, device=x.device),
-            torch.full((), -1e9, dtype=x.dtype, device=x.device),
+            torch.full((), mask_val, dtype=x.dtype, device=x.device),
         )[:, None, None, :]
         for block in self.blocks:
             x = block(x, attn_mask, leader_cond)
 
-        x = self.norm(x.float())
+        if self.norm.weight.dtype == torch.float32:
+            x = self.norm(x.float())
+        else:
+            x = F.layer_norm(
+                x.float(),
+                (self.d,),
+                self.norm.weight.float(),
+                self.norm.bias.float(),
+                self.norm.eps,
+            )
         opt_start = 1 + S + len(pools)
         logits = self.policy_out(self.policy(x[:, opt_start:])).squeeze(-1)
+        logits_mask_val = -1e4 if logits.dtype == torch.float16 else -1e9
         logits = torch.where(
             batch["option_mask"],
             logits,
-            torch.full((), -1e9, dtype=logits.dtype, device=logits.device),
+            torch.full((), logits_mask_val, dtype=logits.dtype, device=logits.device),
         )
         values = torch.tanh(self.value_out(self.value(x[:, 0])).squeeze(-1))
         return logits, values
@@ -655,7 +688,7 @@ def export_lora_adapter(
     for name in sorted(tensors):
         val = tensors[name].astype(np.float16)
         entries[name] = {"offset": offset, "shape": [int(s) for s in val.shape]}
-        blob_parts.append(val.ravel())
+        blob_parts.append(val.ravel(order="C"))
         offset += int(val.size)
     raw_bytes = np.concatenate(blob_parts).tobytes() if blob_parts else b""
 
@@ -736,12 +769,21 @@ def collate_decisions(
         parsed_own.append(own)
 
         opts_raw = np.asarray(comp["options"], dtype=np.float32).copy()
+        if opts_raw.size == 0:
+            opts_raw = np.empty((0, OPTION_INDEX + expected_opts), dtype=np.float32)
+        elif opts_raw.ndim == 1:
+            opts_raw = opts_raw.reshape(-1, OPTION_INDEX + expected_opts)
         if not play_payoff and opts_raw.size > 0:
             _mask_play_payoff_inplace(opts_raw)
-        searched = opts_raw[:, OPTION_INDEX + OPTION_ROW_COLUMN : OPTION_INDEX + OPTION_ROW_COLUMN + 1]
+        searched_col = OPTION_INDEX + OPTION_ROW_COLUMN
+        if opts_raw.shape[1] > searched_col:
+            searched = opts_raw[:, searched_col : searched_col + 1]
+        else:
+            searched = np.full((opts_raw.shape[0], 1), -1.0, dtype=np.float32)
         opt_idx = np.concatenate([opts_raw[:, :OPTION_INDEX], searched], axis=1).astype(np.int32)
         opt_num = opts_raw[:, OPTION_INDEX:].copy()
-        opt_num[:, OPTION_ROW_COLUMN] = 0.0
+        if opt_num.shape[1] > OPTION_ROW_COLUMN:
+            opt_num[:, OPTION_ROW_COLUMN] = 0.0
         parsed_opt_idx.append(opt_idx)
         parsed_opt_num.append(opt_num)
 
@@ -765,8 +807,9 @@ def collate_decisions(
         n_c = len(c_arr)
         if n_c:
             card_idx[b, :n_c] = c_arr[:, :CARD_INDEX].astype(np.int32)
-            w_c = min(c_arr.shape[1] - CARD_INDEX, expected_card_nums)
-            card_num[b, :n_c, :w_c] = c_arr[:, CARD_INDEX : CARD_INDEX + w_c]
+            w_c = min(max(0, c_arr.shape[1] - CARD_INDEX), expected_card_nums)
+            if w_c:
+                card_num[b, :n_c, :w_c] = c_arr[:, CARD_INDEX : CARD_INDEX + w_c]
             card_mask[b, :n_c] = True
         own = parsed_own[b]
         if len(own):
@@ -777,7 +820,8 @@ def collate_decisions(
         if n_k:
             option_idx[b, :n_k] = oi_arr
             w_o = min(on_arr.shape[1], expected_opts)
-            option_num[b, :n_k, :w_o] = on_arr[:, :w_o]
+            if w_o:
+                option_num[b, :n_k, :w_o] = on_arr[:, :w_o]
             option_mask[b, :n_k] = True
 
     return {
@@ -805,8 +849,12 @@ def score_decisions_batch(
     if not decisions:
         return [], np.empty((0,), dtype=np.float32)
 
-    if use_amp is None:
-        use_amp = device.type == "cuda"
+    chunk_size = max(1, int(chunk_size))
+    amp_enabled = (
+        autocast_bfloat16_enabled(device, True)
+        if use_amp is None
+        else autocast_bfloat16_enabled(device, bool(use_amp))
+    )
 
     # Sort by sequence+option length for tighter padding across chunks
     order = sorted(
@@ -821,33 +869,38 @@ def score_decisions_batch(
 
     was_training = model.training
     model.eval()
-    with torch.inference_mode():
-        for start in range(0, len(order), chunk_size):
-            idxs = order[start : start + chunk_size]
-            sub = [decisions[i] for i in idxs]
-            batch = collate_decisions(
-                sub,
-                device=device,
-                expected_globs=model.globs,
-                expected_card_nums=model.card_nums,
-                expected_opts=model.opts,
-                play_payoff=meta.play_payoff,
-            )
-            if use_amp:
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+    try:
+        with torch.inference_mode():
+            for start in range(0, len(order), chunk_size):
+                idxs = order[start : start + chunk_size]
+                sub = [decisions[i] for i in idxs]
+                batch = collate_decisions(
+                    sub,
+                    device=device,
+                    expected_globs=model.globs,
+                    expected_card_nums=model.card_nums,
+                    expected_opts=model.opts,
+                    play_payoff=meta.play_payoff,
+                )
+                if amp_enabled:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        logits, values = model(batch)
+                else:
                     logits, values = model(batch)
-            else:
-                logits, values = model(batch)
-            probs_t = F.softmax(logits.float(), dim=-1).cpu().numpy()
-            vals_np = values.float().cpu().numpy()
-            for row, orig_idx in enumerate(idxs):
-                n_opts = len(decisions[orig_idx]["compact"]["options"])
-                p = probs_t[row, :n_opts].astype(np.float32)
-                s = float(p.sum())
-                if s > 0:
-                    p = p / s
-                probs_out[orig_idx] = p
-                values_out[orig_idx] = float(vals_np[row])
-    if was_training:
-        model.train()
+                probs_t = F.softmax(logits.float(), dim=-1).cpu().numpy()
+                vals_np = values.float().cpu().numpy()
+                for row, orig_idx in enumerate(idxs):
+                    n_opts = len(decisions[orig_idx]["compact"]["options"])
+                    p = probs_t[row, :n_opts].astype(np.float32, copy=True)
+                    if n_opts > 0:
+                        s = float(p.sum())
+                        if np.isfinite(s) and s > 0.0:
+                            p = p / s
+                        else:
+                            p = np.full((n_opts,), 1.0 / n_opts, dtype=np.float32)
+                    probs_out[orig_idx] = p
+                    values_out[orig_idx] = float(vals_np[row])
+    finally:
+        if was_training:
+            model.train()
     return probs_out, values_out

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,7 @@ from .legality import CardCatalog, Deck
 from .model import (
     CompactScorerPyTorch,
     LoadedPackMeta,
+    autocast_bfloat16_enabled,
     load_compact_pack,
     score_decisions_batch,
 )
@@ -110,7 +113,13 @@ def allocate_seeds_by_weight(
     n_opp = len(opponents)
     if n_opp == 0 or total_seeds <= 0:
         return {}
-    weights = np.array([max(0.0, o.weight) for o in opponents], dtype=np.float64)
+    weights = np.array(
+        [
+            float(o.weight) if (math.isfinite(float(o.weight)) and float(o.weight) > 0.0) else 0.0
+            for o in opponents
+        ],
+        dtype=np.float64,
+    )
     if weights.sum() <= 0:
         weights[:] = 1.0
     weights /= weights.sum()
@@ -128,7 +137,7 @@ def allocate_seeds_by_weight(
         counts += floors
         leftover = int(rem - floors.sum())
         if leftover > 0:
-            order = np.argsort(-(raw - floors))
+            order = np.argsort(-(raw - floors), kind="stable")
             for idx in order[:leftover]:
                 counts[idx] += 1
 
@@ -198,9 +207,79 @@ def format_replay_jsonl(
                 "events": [],
             }
         )
-    import json
-
     return "\n".join(json.dumps(line) for line in lines) + "\n"
+
+
+def _select_balanced_traces(
+    deck: Deck,
+    win_candidates: list[tuple[dict[str, Any], dict[str, Any]]],
+    loss_candidates: list[tuple[dict[str, Any], dict[str, Any]]],
+    limit: int,
+) -> list[CapturedTrace]:
+    """Select balanced win/loss traces, backfilling from the other outcome if scarce."""
+    if limit <= 0:
+        return []
+    win_target = (limit + 1) // 2
+    loss_target = limit // 2
+
+    chosen: list[tuple[bool, dict[str, Any], dict[str, Any]]] = []
+    w_idx = 0
+    l_idx = 0
+    w_used = 0
+    l_used = 0
+    while len(chosen) < limit and (w_idx < len(win_candidates) or l_idx < len(loss_candidates)):
+        progressed = False
+        if w_used < win_target and w_idx < len(win_candidates):
+            job, res = win_candidates[w_idx]
+            w_idx += 1
+            w_used += 1
+            chosen.append((True, job, res))
+            progressed = True
+        if len(chosen) >= limit:
+            break
+        if l_used < loss_target and l_idx < len(loss_candidates):
+            job, res = loss_candidates[l_idx]
+            l_idx += 1
+            l_used += 1
+            chosen.append((False, job, res))
+            progressed = True
+        if not progressed:
+            break
+
+    while len(chosen) < limit and w_idx < len(win_candidates):
+        job, res = win_candidates[w_idx]
+        w_idx += 1
+        chosen.append((True, job, res))
+    while len(chosen) < limit and l_idx < len(loss_candidates):
+        job, res = loss_candidates[l_idx]
+        l_idx += 1
+        chosen.append((False, job, res))
+
+    traces: list[CapturedTrace] = []
+    for won, job, res in chosen:
+        opp: MetaOpponent = job["opp"]
+        cand_seat = job["cand_seat"]
+        outcome_tag = "win" if won else "loss"
+        fname = f"{deck.leader}_{opp.leader}_{cand_seat}_{outcome_tag}_{job['slot_id']}.jsonl"
+        traces.append(
+            CapturedTrace(
+                filename=fname,
+                opponent_id=opp.id,
+                opponent_name=opp.name,
+                cand_seat=cand_seat,
+                won=won,
+                turns=int(res.get("turn", 0)),
+                jsonl_text=format_replay_jsonl(
+                    cand_deck=deck,
+                    opp=opp,
+                    cand_seat=cand_seat,
+                    seed=job["seed"],
+                    winner=res["winner"],
+                    raw_trace=res["trace"],
+                ),
+            )
+        )
+    return traces
 
 
 class PairedEvaluator:
@@ -217,6 +296,7 @@ class PairedEvaluator:
         device: torch.device,
         batch_size: int = 256,
         use_amp: bool | None = None,
+        max_gpu_specialists: int = 6,
     ) -> None:
         self.env = env
         self.catalog = catalog
@@ -225,37 +305,108 @@ class PairedEvaluator:
         self.meta_opponents = list(meta_opponents)
         self.device = device
         self.batch_size = max(1, int(batch_size))
-        self.use_amp = (device.type == "cuda") if use_amp is None else bool(use_amp)
+        self.use_amp = (
+            autocast_bfloat16_enabled(device, True)
+            if use_amp is None
+            else autocast_bfloat16_enabled(device, bool(use_amp))
+        )
+        self.max_gpu_specialists = max(1, int(max_gpu_specialists))
+        self._max_cpu_specialists = max(24, self.max_gpu_specialists * 2)
+        self._evicted_since_empty_cache = False
         self.env_card_rows: dict[str, int] = env.assets()["cardRows"]
         self.row_to_card_id: list[str] = env.card_row_to_id()
 
-        # Load base model once
+        # Load base model once (kept pinned outside the evictable specialist cache)
         self.base_model, self.base_meta = load_compact_pack(
             self.base_pack_path,
             None,
             device=self.device,
             env_card_rows=self.env_card_rows,
         )
-        self._specialist_cache: dict[str, tuple[CompactScorerPyTorch, LoadedPackMeta]] = {}
+        self._specialist_cache: OrderedDict[str, tuple[CompactScorerPyTorch, LoadedPackMeta]] = (
+            OrderedDict()
+        )
+        self._specialist_cpu_cache: OrderedDict[str, tuple[CompactScorerPyTorch, LoadedPackMeta]] = (
+            OrderedDict()
+        )
 
     def adapter_path_for(self, leader_id: str) -> Path | None:
         p = self.adapters_dir / f"scorer-adapter-{leader_id.lower()}.json"
         return p if p.is_file() else None
 
-    def get_specialist(self, leader_id: str) -> tuple[CompactScorerPyTorch, LoadedPackMeta]:
+    def _evict_if_needed(self, pinned: set[str] | None = None) -> None:
+        pinned_keys = pinned or set()
+        while len(self._specialist_cache) >= self.max_gpu_specialists:
+            evict_key: str | None = None
+            for k in self._specialist_cache:
+                if k not in pinned_keys:
+                    evict_key = k
+                    break
+            if evict_key is None:
+                break
+            old_model, old_meta = self._specialist_cache.pop(evict_key)
+            if self.device.type == "cuda":
+                old_model.to("cpu")
+                self._evicted_since_empty_cache = True
+            self._specialist_cpu_cache[evict_key] = (old_model, old_meta)
+            self._specialist_cpu_cache.move_to_end(evict_key)
+            while len(self._specialist_cpu_cache) > self._max_cpu_specialists:
+                self._specialist_cpu_cache.popitem(last=False)
+
+    def _get_specialist_with_pins(
+        self, leader_id: str, pinned: set[str] | None = None
+    ) -> tuple[CompactScorerPyTorch, LoadedPackMeta]:
         key = leader_id.upper()
-        if key not in self._specialist_cache:
-            ad = self.adapter_path_for(key)
-            if ad is not None:
-                self._specialist_cache[key] = load_compact_pack(
-                    self.base_pack_path,
-                    ad,
-                    device=self.device,
-                    env_card_rows=self.env_card_rows,
-                )
-            else:
-                self._specialist_cache[key] = (self.base_model, self.base_meta)
-        return self._specialist_cache[key]
+        if key in self._specialist_cache:
+            self._specialist_cache.move_to_end(key)
+            return self._specialist_cache[key]
+        if key in self._specialist_cpu_cache:
+            self._evict_if_needed(pinned)
+            model, meta = self._specialist_cpu_cache.pop(key)
+            if self.device.type == "cuda":
+                model.to(self.device)
+            self._specialist_cache[key] = (model, meta)
+            return model, meta
+        ad = self.adapter_path_for(key)
+        if ad is None:
+            return self.base_model, self.base_meta
+        self._evict_if_needed(pinned)
+        loaded = load_compact_pack(
+            self.base_pack_path,
+            ad,
+            device=self.device,
+            env_card_rows=self.env_card_rows,
+        )
+        self._specialist_cache[key] = loaded
+        return loaded
+
+    def get_specialist(self, leader_id: str) -> tuple[CompactScorerPyTorch, LoadedPackMeta]:
+        """Return specialist model for `leader_id`, offloading LRU models when over cap."""
+        return self._get_specialist_with_pins(leader_id, pinned=None)
+
+    def offload_specialists_to_cpu(self) -> None:
+        """Move all cached specialist models off GPU VRAM into the CPU cache."""
+        while self._specialist_cache:
+            key, (model, meta) = self._specialist_cache.popitem(last=False)
+            if self.device.type == "cuda":
+                model.to("cpu")
+                self._evicted_since_empty_cache = True
+            self._specialist_cpu_cache[key] = (model, meta)
+            self._specialist_cpu_cache.move_to_end(key)
+        while len(self._specialist_cpu_cache) > self._max_cpu_specialists:
+            self._specialist_cpu_cache.popitem(last=False)
+        if self.device.type == "cuda" and self._evicted_since_empty_cache:
+            torch.cuda.empty_cache()
+            self._evicted_since_empty_cache = False
+
+    def clear_specialist_cache(self) -> None:
+        """Drop all cached specialist models from GPU and CPU memory."""
+        had_gpu = bool(self._specialist_cache)
+        self._specialist_cache.clear()
+        self._specialist_cpu_cache.clear()
+        self._evicted_since_empty_cache = False
+        if self.device.type == "cuda" and had_gpu:
+            torch.cuda.empty_cache()
 
     def evaluate(
         self,
@@ -311,8 +462,12 @@ class PairedEvaluator:
         if seed_map is None:
             seed_map = allocate_seeds_by_weight(opps, total_seeds, seed_prefix)
 
+        pinned_keys: set[str] = set()
         if candidate_model is None or candidate_meta is None:
-            cand_m, cand_meta = self.get_specialist(decks[0].leader)
+            cand_key = decks[0].leader.upper()
+            cand_m, cand_meta = self._get_specialist_with_pins(cand_key, pinned=pinned_keys)
+            if cand_key in self._specialist_cache:
+                pinned_keys.add(cand_key)
         else:
             cand_m, cand_meta = candidate_model, candidate_meta
 
@@ -333,7 +488,10 @@ class PairedEvaluator:
         card_stats_list: list[dict[str, CardGameStats]] = [
             {cid: CardGameStats() for cid in d.cards} for d in decks
         ]
-        traces_list: list[list[CapturedTrace]] = [[] for _ in decks]
+        trace_wins: list[list[tuple[dict[str, Any], dict[str, Any]]]] = [[] for _ in decks]
+        trace_losses: list[list[tuple[dict[str, Any], dict[str, Any]]]] = [[] for _ in decks]
+        trace_win_opps: list[set[str]] = [set() for _ in decks]
+        trace_loss_opps: list[set[str]] = [set() for _ in decks]
 
         # Build job queue
         jobs: list[dict[str, Any]] = []
@@ -390,10 +548,6 @@ class PairedEvaluator:
                 for d, mm, cs in zip(decks, matchup_maps, card_stats_list)
             ]
 
-        # Ensure all needed opponent specialist models are loaded
-        for opp_key in {j["opp_model_key"] for j in jobs}:
-            self.get_specialist(opp_key)
-
         rng = np.random.default_rng(rng_seed)
         job_cursor = 0
         active_meta: dict[int, dict[str, Any]] = {}
@@ -416,6 +570,7 @@ class PairedEvaluator:
             ms = matchup_maps[d_idx][opp.id]
             if res.get("truncated") or res.get("winner") not in ("p1", "p2"):
                 ms.truncated += 1
+                card_track.pop(job["slot_id"], None)
                 return
             won = res["winner"] == cand_seat
             ms.games += 1
@@ -444,153 +599,27 @@ class PairedEvaluator:
                         stats.played_wins += int(won)
 
             if record_traces_count > 0 and "trace" in res:
-                t_list = traces_list[d_idx]
-                # Collect balanced wins & losses across opponents
-                if len(t_list) < record_traces_count:
-                    want_win = len(t_list) % 2 == 0
-                    need_any = len(t_list) >= record_traces_count // 2
-                    if need_any or won == want_win:
-                        outcome_tag = "win" if won else "loss"
-                        fname = f"{decks[d_idx].leader}_{opp.leader}_{cand_seat}_{outcome_tag}_{job['slot_id']}.jsonl"
-                        t_list.append(
-                            CapturedTrace(
-                                filename=fname,
-                                opponent_id=opp.id,
-                                opponent_name=opp.name,
-                                cand_seat=cand_seat,
-                                won=won,
-                                turns=int(res.get("turn", 0)),
-                                jsonl_text=format_replay_jsonl(
-                                    cand_deck=decks[d_idx],
-                                    opp=opp,
-                                    cand_seat=cand_seat,
-                                    seed=job["seed"],
-                                    winner=res["winner"],
-                                    raw_trace=res["trace"],
-                                ),
-                            )
-                        )
+                pool = trace_wins[d_idx] if won else trace_losses[d_idx]
+                seen_opps = trace_win_opps[d_idx] if won else trace_loss_opps[d_idx]
+                target = (record_traces_count + 1) // 2 if won else record_traces_count // 2
+                # Always keep up to target traces; beyond target (for backfill), prefer new opponents
+                # and cap pool size strictly at record_traces_count to bound memory.
+                if len(pool) < record_traces_count:
+                    if len(pool) < target or opp.id not in seen_opps or target == 0:
+                        pool.append((job, res))
+                        seen_opps.add(opp.id)
+                    elif len(pool) < record_traces_count:
+                        pool.append((job, res))
 
-        # Prime initial batch
-        init_batch = jobs[: self.batch_size]
-        job_cursor = len(init_batch)
-        for j in init_batch:
-            active_meta[j["slot_id"]] = j
-            _register_card_track(j["slot_id"])
-        for res in self.env.reset([j["spec"] for j in init_batch]):
-            if "error" in res:
-                raise RuntimeError(f"Rust env reset error: {res['error']}")
-            sid = res["id"]
-            if res["done"]:
-                _record_done(active_meta.pop(sid), res)
-            else:
-                active_obs[sid] = res
-
-        # Top-up helper for games that finish immediately on reset
-        while job_cursor < len(jobs) and len(active_meta) < self.batch_size:
-            extra = jobs[job_cursor : job_cursor + (self.batch_size - len(active_meta))]
-            job_cursor += len(extra)
-            for j in extra:
-                active_meta[j["slot_id"]] = j
-                _register_card_track(j["slot_id"])
-            for res in self.env.reset([j["spec"] for j in extra]):
-                if "error" in res:
-                    raise RuntimeError(f"Rust env reset error: {res['error']}")
-                sid = res["id"]
-                if res["done"]:
-                    _record_done(active_meta.pop(sid), res)
-                else:
-                    active_obs[sid] = res
-
-        # Main batched step loop
-        while active_obs:
-            # Group active observations by model owner
-            cand_group: list[tuple[int, dict[str, Any]]] = []
-            opp_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
-            for sid, obs in active_obs.items():
-                j = active_meta[sid]
-                if obs["seat"] == j["cand_seat"]:
-                    cand_group.append((sid, obs))
-                    if track_cards and sid in card_track:
-                        ct = card_track[sid]
-                        cards_arr = obs["compact"]["cards"]
-                        is_t1 = int(obs["turn"]) == 1 and not ct["seen_t1"]
-                        for row in cards_arr:
-                            c_idx = int(row[0])
-                            z = int(row[1])
-                            if 0 <= c_idx < len(self.row_to_card_id):
-                                cid = self.row_to_card_id[c_idx]
-                                if z == 1:
-                                    ct["drawn"].add(cid)
-                                    if is_t1:
-                                        ct["opening"].add(cid)
-                                elif z in (2, 3):
-                                    ct["played"].add(cid)
-                        if is_t1:
-                            ct["seen_t1"] = True
-                else:
-                    opp_groups.setdefault(j["opp_model_key"], []).append((sid, obs))
-
-            chosen_actions: dict[int, int] = {}
-
-            def _pick_actions(
-                model: CompactScorerPyTorch,
-                meta: LoadedPackMeta,
-                items: list[tuple[int, dict[str, Any]]],
-                is_cand: bool,
-                out_actions: dict[int, int],
-            ) -> None:
-                if not items:
-                    return
-                probs_list, _ = score_decisions_batch(
-                    model,
-                    meta,
-                    [obs for _, obs in items],
-                    device=self.device,
-                    chunk_size=self.batch_size,
-                    use_amp=self.use_amp,
-                )
-                for (sid, obs), probs in zip(items, probs_list):
-                    if sample and len(probs) > 1:
-                        p = probs.astype(np.float64)
-                        p = p / p.sum() if p.sum() > 0 else np.full_like(p, 1.0 / len(p))
-                        a_idx = int(rng.choice(len(p), p=p))
-                    else:
-                        a_idx = int(np.argmax(probs))
-                    out_actions[sid] = a_idx
-                    if is_cand and track_cards and sid in card_track:
-                        opts_arr = obs["compact"]["options"]
-                        if 0 <= a_idx < len(opts_arr):
-                            opt_type = int(opts_arr[a_idx, 0])
-                            opt_card_row = int(opts_arr[a_idx, 4])
-                            if opt_type in (1, 5, 6) and 0 <= opt_card_row < len(self.row_to_card_id):
-                                card_track[sid]["played"].add(self.row_to_card_id[opt_card_row])
-
-            _pick_actions(cand_m, cand_meta, cand_group, is_cand=True, out_actions=chosen_actions)
-            for opp_key, items in opp_groups.items():
-                om, ometa = self.get_specialist(opp_key)
-                _pick_actions(om, ometa, items, is_cand=False, out_actions=chosen_actions)
-
-            active_obs.clear()
-            step_results = self.env.step_fast(chosen_actions)
-            finished_count = 0
-            for res in step_results:
-                if "error" in res:
-                    raise RuntimeError(f"Rust env step error: {res['error']}")
-                sid = res["id"]
-                if res["done"]:
-                    _record_done(active_meta.pop(sid), res)
-                    finished_count += 1
-                else:
-                    active_obs[sid] = res
-
-            if finished_count > 0 and job_cursor < len(jobs):
-                repl = jobs[job_cursor : job_cursor + finished_count]
-                job_cursor += len(repl)
-                for j in repl:
+        def _fill_slots() -> None:
+            nonlocal job_cursor
+            while job_cursor < len(jobs) and len(active_meta) < self.batch_size:
+                extra = jobs[job_cursor : job_cursor + (self.batch_size - len(active_meta))]
+                job_cursor += len(extra)
+                for j in extra:
                     active_meta[j["slot_id"]] = j
                     _register_card_track(j["slot_id"])
-                for res in self.env.reset([j["spec"] for j in repl]):
+                for res in self.env.reset([j["spec"] for j in extra]):
                     if "error" in res:
                         raise RuntimeError(f"Rust env reset error: {res['error']}")
                     sid = res["id"]
@@ -599,17 +628,136 @@ class PairedEvaluator:
                     else:
                         active_obs[sid] = res
 
+        try:
+            _fill_slots()
+
+            # Main batched step loop
+            while active_obs:
+                # Group active observations by model owner
+                cand_group: list[tuple[int, dict[str, Any]]] = []
+                opp_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+                for sid, obs in active_obs.items():
+                    j = active_meta[sid]
+                    if obs["seat"] == j["cand_seat"]:
+                        cand_group.append((sid, obs))
+                        if track_cards and sid in card_track:
+                            ct = card_track[sid]
+                            cards_arr = obs["compact"]["cards"]
+                            is_t1 = int(obs["turn"]) == 1 and not ct["seen_t1"]
+                            for row in cards_arr:
+                                c_idx = int(row[0])
+                                z = int(row[1])
+                                if 0 <= c_idx < len(self.row_to_card_id):
+                                    cid = self.row_to_card_id[c_idx]
+                                    if z == 1:
+                                        ct["drawn"].add(cid)
+                                        if is_t1:
+                                            ct["opening"].add(cid)
+                                    elif z in (2, 3):
+                                        ct["played"].add(cid)
+                            if is_t1:
+                                ct["seen_t1"] = True
+                    else:
+                        opp_groups.setdefault(j["opp_model_key"], []).append((sid, obs))
+
+                chosen_actions: dict[int, int] = {}
+
+                def _pick_actions(
+                    model: CompactScorerPyTorch,
+                    meta: LoadedPackMeta,
+                    items: list[tuple[int, dict[str, Any]]],
+                    is_cand: bool,
+                    out_actions: dict[int, int],
+                ) -> None:
+                    if not items:
+                        return
+                    probs_list, _ = score_decisions_batch(
+                        model,
+                        meta,
+                        [obs for _, obs in items],
+                        device=self.device,
+                        chunk_size=self.batch_size,
+                        use_amp=self.use_amp,
+                    )
+                    for (sid, obs), probs in zip(items, probs_list):
+                        if sample and len(probs) > 1:
+                            p = probs.astype(np.float64)
+                            p_sum = float(p.sum())
+                            p = (
+                                p / p_sum
+                                if (np.isfinite(p_sum) and p_sum > 0.0)
+                                else np.full((len(p),), 1.0 / len(p), dtype=np.float64)
+                            )
+                            a_idx = int(rng.choice(len(p), p=p))
+                        else:
+                            a_idx = int(np.argmax(probs))
+                        out_actions[sid] = a_idx
+                        if is_cand and track_cards and sid in card_track:
+                            opts_arr = obs["compact"]["options"]
+                            if 0 <= a_idx < len(opts_arr) and opts_arr.shape[1] > 4:
+                                opt_type = int(opts_arr[a_idx, 0])
+                                opt_card_row = int(opts_arr[a_idx, 4])
+                                if opt_type in (1, 5, 6) and 0 <= opt_card_row < len(
+                                    self.row_to_card_id
+                                ):
+                                    card_track[sid]["played"].add(
+                                        self.row_to_card_id[opt_card_row]
+                                    )
+
+                _pick_actions(
+                    cand_m, cand_meta, cand_group, is_cand=True, out_actions=chosen_actions
+                )
+                # Score already-resident specialists first to avoid LRU thrashing when
+                # unique opponents exceed `max_gpu_specialists`.
+                ordered_opp_keys = sorted(
+                    opp_groups.keys(), key=lambda k: 0 if k in self._specialist_cache else 1
+                )
+                for opp_key in ordered_opp_keys:
+                    items = opp_groups[opp_key]
+                    om, ometa = self._get_specialist_with_pins(opp_key, pinned=pinned_keys)
+                    _pick_actions(om, ometa, items, is_cand=False, out_actions=chosen_actions)
+
+                active_obs.clear()
+                step_results = self.env.step_fast(chosen_actions)
+                finished_count = 0
+                for res in step_results:
+                    if "error" in res:
+                        raise RuntimeError(f"Rust env step error: {res['error']}")
+                    sid = res["id"]
+                    if res["done"]:
+                        _record_done(active_meta.pop(sid), res)
+                        finished_count += 1
+                    else:
+                        active_obs[sid] = res
+
+                if finished_count > 0 and job_cursor < len(jobs):
+                    _fill_slots()
+        finally:
+            card_track.clear()
+            if self.device.type == "cuda" and self._evicted_since_empty_cache:
+                torch.cuda.empty_cache()
+                self._evicted_since_empty_cache = False
+
         # Aggregate weighted win rates & SEs
         eval_results: list[EvalResult] = []
         for d_idx, deck in enumerate(decks):
             stats_list = list(matchup_maps[d_idx].values())
             active_stats = [s for s in stats_list if s.games > 0]
-            w_sum = sum(s.weight for s in active_stats)
+            w_sum = sum(
+                s.weight
+                for s in active_stats
+                if math.isfinite(s.weight) and s.weight > 0.0
+            )
             if w_sum > 0:
-                w_wr = sum((s.weight / w_sum) * s.win_rate for s in active_stats)
+                w_wr = sum(
+                    (s.weight / w_sum) * s.win_rate
+                    for s in active_stats
+                    if math.isfinite(s.weight) and s.weight > 0.0
+                )
                 w_var = sum(
                     ((s.weight / w_sum) ** 2) * (s.win_rate * (1.0 - s.win_rate) / max(1, s.games))
                     for s in active_stats
+                    if math.isfinite(s.weight) and s.weight > 0.0
                 )
                 w_se = math.sqrt(max(0.0, w_var))
             else:
@@ -617,6 +765,13 @@ class PairedEvaluator:
                 w_se = 0.0
             ci_lo = max(0.0, w_wr - 1.96 * w_se)
             ci_hi = min(1.0, w_wr + 1.96 * w_se)
+            traces = (
+                _select_balanced_traces(
+                    deck, trace_wins[d_idx], trace_losses[d_idx], record_traces_count
+                )
+                if record_traces_count > 0
+                else []
+            )
             eval_results.append(
                 EvalResult(
                     deck=deck,
@@ -629,7 +784,7 @@ class PairedEvaluator:
                     per_matchup=stats_list,
                     per_game_outcomes=game_outcomes[d_idx],
                     card_stats=card_stats_list[d_idx],
-                    traces=traces_list[d_idx],
+                    traces=traces,
                 )
             )
         return eval_results

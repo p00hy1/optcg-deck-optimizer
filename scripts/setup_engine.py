@@ -64,6 +64,15 @@ def required_artifacts(cache_dir: Path) -> list[Path]:
     ]
 
 
+MANIFEST_HASH_KEYS = (
+    "pinnedSha",
+    "patchSha256",
+    "compactAssetsScriptSha256",
+    "catalogScriptSha256",
+    "modelRelease",
+)
+
+
 def is_cache_valid(cache_dir: Path, expected_meta: dict[str, str]) -> bool:
     meta_path = cache_dir / "manifest.json"
     if not meta_path.is_file():
@@ -72,12 +81,12 @@ def is_cache_valid(cache_dir: Path, expected_meta: dict[str, str]) -> bool:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    if meta.get("pinnedSha") != expected_meta["pinnedSha"]:
+    if not isinstance(meta, dict):
         return False
-    if meta.get("patchSha256") != expected_meta["patchSha256"]:
-        return False
-    if meta.get("modelRelease") != expected_meta["modelRelease"]:
-        return False
+    for key in MANIFEST_HASH_KEYS:
+        expected_val = expected_meta.get(key)
+        if not expected_val or meta.get(key) != expected_val:
+            return False
     return all(p.is_file() and p.stat().st_size > 0 for p in required_artifacts(cache_dir))
 
 
@@ -161,12 +170,14 @@ def build_and_cache(cache_dir: Path, src_dir: Path, skip_build_if_cached: bool) 
     expected_meta = {
         "pinnedSha": PINNED_SHA,
         "patchSha256": sha256_file(PATCH_PATH),
+        "compactAssetsScriptSha256": sha256_file(COMPACT_ASSETS_SCRIPT),
+        "catalogScriptSha256": sha256_file(CATALOG_SCRIPT),
         "modelRelease": MODEL_RELEASE_TAG,
     }
     cache_dir.mkdir(parents=True, exist_ok=True)
     if skip_build_if_cached and is_cache_valid(cache_dir, expected_meta):
         print(f"[setup] Cache hit at {cache_dir}; reusing built engine and models.", flush=True)
-        return expected_meta
+        return json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8"))
 
     ensure_open_optcg_repo(src_dir)
     apply_patch_idempotent(src_dir, PATCH_PATH)
