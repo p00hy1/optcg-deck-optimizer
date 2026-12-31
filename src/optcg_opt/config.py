@@ -28,21 +28,26 @@ class MetaOpponent:
 
 @dataclass
 class ConstraintsConfig:
-    """Optional user guardrails on top of official Standard legality rules."""
+    """Optional user guardrails on top of official format legality rules."""
 
     locked_cards: dict[str, int] = field(default_factory=dict)
     banned_cards: list[str] = field(default_factory=list)
     min_2k_counters: int | None = None
     max_non_counters: int | None = None
+    allowed_sets: list[str] = field(default_factory=list)
+    max_set_number: int | None = None
 
     def normalized(self) -> ConstraintsConfig:
         locked = {k.strip().upper(): int(v) for k, v in self.locked_cards.items() if int(v) > 0}
         banned = sorted({c.strip().upper() for c in self.banned_cards if c.strip()})
+        allowed = sorted({s.strip().upper() for s in self.allowed_sets if s.strip()})
         return ConstraintsConfig(
             locked_cards=locked,
             banned_cards=banned,
             min_2k_counters=self.min_2k_counters,
             max_non_counters=self.max_non_counters,
+            allowed_sets=allowed,
+            max_set_number=self.max_set_number,
         )
 
 
@@ -108,6 +113,46 @@ class RunConfig:
     mirror_weight: float = 0.12
     seed: int = 42
     workers: int = 0  # 0 => auto-detect os.cpu_count()
+    batch_size: int = 256
+    device: str = "auto"
+    constraints: ConstraintsConfig = field(default_factory=ConstraintsConfig)
+    model_release: str = "model-v74-ppo"
+    format_name: str = "standard"
+    objective: str = "weighted"
+    minimax_alpha: float = 0.25
+    search_mode: str = "hybrid_bandit"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["work_dir"] = str(self.work_dir)
+        d["artifacts_dir"] = str(self.artifacts_dir)
+        return d
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+
+@dataclass
+class MultiLeaderConfig:
+    """Top-level configuration for a multi-leader dynamic meta optimization run."""
+
+    leaders: list[str]
+    preset: PresetConfig
+    work_dir: Path
+    artifacts_dir: Path
+    meta_opponents: list[MetaOpponent]
+    dynamic_meta_rounds: int = 1
+    include_mirror: bool = True
+    mirror_weight: float = 0.12
+    format_name: str = "standard"
+    objective: str = "weighted"
+    minimax_alpha: float = 0.25
+    search_mode: str = "hybrid_bandit"
+    seed: int = 42
+    workers: int = 0
     batch_size: int = 256
     device: str = "auto"
     constraints: ConstraintsConfig = field(default_factory=ConstraintsConfig)

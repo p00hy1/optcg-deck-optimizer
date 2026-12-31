@@ -20,6 +20,26 @@ from .config import ConstraintsConfig
 
 DECK_SIZE = 50
 _SIM_LINE_RE = re.compile(r"^\s*(\d+)\s*x?\s*([A-Z0-9]+-[A-Z0-9]+)\s*$", re.IGNORECASE)
+_SET_PREFIX_RE = re.compile(r"^([A-Z]+)(\d*)-", re.IGNORECASE)
+
+
+def parse_card_set(card_number: str) -> tuple[str, int | None, str]:
+    """Parse ``(prefix, set_number, set_code)`` from a card number.
+
+    Examples:
+        - ``OP18-060`` -> ``("OP", 18, "OP18")``
+        - ``EB05-010`` -> ``("EB", 5, "EB05")``
+        - ``ST38-001`` -> ``("ST", 38, "ST38")``
+        - ``P-116`` -> ``("P", None, "P")``
+    """
+    cn = card_number.strip().upper()
+    m = _SET_PREFIX_RE.match(cn)
+    if not m:
+        return (cn, None, cn)
+    prefix = m.group(1).upper()
+    num_str = m.group(2)
+    set_num = int(num_str) if num_str else None
+    return (prefix, set_num, f"{prefix}{num_str}")
 
 
 @dataclass(frozen=True)
@@ -237,7 +257,7 @@ class CardCatalog:
 
 
 class DeckValidator:
-    """Validates decks against official Standard rules plus optional user guardrails."""
+    """Validates decks against official format rules plus optional user guardrails."""
 
     def __init__(
         self,
@@ -247,14 +267,44 @@ class DeckValidator:
     ) -> None:
         self.catalog = catalog
         self.constraints = (constraints or ConstraintsConfig()).normalized()
-        self.format_name = format_name
+        self.format_name = format_name.strip().lower()
         self._user_banned = frozenset(self.constraints.banned_cards)
+        self._allowed_sets = frozenset(self.constraints.allowed_sets)
 
-    def _is_card_legal_for_leader(self, card: CardInfo, leader: CardInfo) -> str | None:
+    def _check_set_constraints(self, card_number: str) -> str | None:
+        prefix, set_num, set_code = parse_card_set(card_number)
+        if self._allowed_sets and set_code not in self._allowed_sets:
+            return (
+                f"{card_number} (set {set_code}) is excluded by user allowed_sets."
+            )
+        if (
+            self.constraints.max_set_number is not None
+            and prefix == "OP"
+            and set_num is not None
+            and set_num > self.constraints.max_set_number
+        ):
+            return (
+                f"{card_number} (set {set_code}) exceeds user "
+                f"max_set_number={self.constraints.max_set_number}."
+            )
+        return None
+
+    def _is_card_legal_for_leader(
+        self,
+        card: CardInfo,
+        leader: CardInfo,
+        check_user_constraints: bool = True,
+    ) -> str | None:
         if card.card_number in self.catalog.banned_cards or card.banned:
             return f"{card.card_number} is currently banned from official decks."
-        if card.card_number in self._user_banned:
-            return f"{card.card_number} is excluded by user banned_cards."
+        if check_user_constraints:
+            if card.card_number in self._user_banned:
+                return f"{card.card_number} is excluded by user banned_cards."
+            set_err = self._check_set_constraints(card.card_number)
+            if set_err is not None:
+                return set_err
+        if card.card_number.upper().startswith("FIX-") or "Fixture" in card.types:
+            return f"{card.card_number} is a synthetic fixture card and cannot be in playable decks."
         if card.category == "leader":
             return f"{card.card_number} is a Leader card and cannot be in the main deck."
         if card.event_restricted:
@@ -318,6 +368,10 @@ class DeckValidator:
             return errors
         if leader.card_number in self.catalog.banned_cards or leader.banned:
             errors.append(f"{leader.card_number} is currently banned from official decks.")
+        elif leader.card_number.upper().startswith("FIX-") or "Fixture" in leader.types:
+            errors.append(
+                f"{leader.card_number} is a synthetic fixture card and cannot be in playable decks."
+            )
         elif leader.event_restricted:
             errors.append(f"{leader.card_number} is event-restricted.")
         elif self.format_name == "standard" and not leader.standard_legal:
@@ -334,9 +388,10 @@ class DeckValidator:
             if card is None:
                 errors.append(f"{card_id} is not a known card.")
                 continue
-            reason = self._is_card_legal_for_leader(card, leader)
-            # Ignore user banned_cards when validating external opponent/human decks
-            if reason is not None and (check_user_constraints or "user banned_cards" not in reason):
+            reason = self._is_card_legal_for_leader(
+                card, leader, check_user_constraints=check_user_constraints
+            )
+            if reason is not None:
                 errors.append(reason)
             if not isinstance(qty, int) or qty < 1:
                 errors.append(f"{card_id} must have a positive integer quantity.")
