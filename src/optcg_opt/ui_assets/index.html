@@ -285,6 +285,34 @@
             <button type="button" class="btn-danger" id="btn-stop-run" disabled>安全中止 (保留 Checkpoint)</button>
           </div>
         </div>
+        <div class="live-progress-wrap" id="live-progress-wrap">
+          <div class="progress-head">
+            <span id="live-stage-label">待機中</span>
+            <span class="mono" id="live-stage-pct">—</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="live-progress-fill" style="width:0%"></div>
+          </div>
+          <p class="muted mono live-detail" id="live-detail-line">啟動任務後會即時顯示對局計數、速度與預估剩餘時間。</p>
+          <div class="live-kpi-grid">
+            <div class="live-kpi">
+              <div class="live-kpi-label">累計模擬對局</div>
+              <div class="live-kpi-value mono" id="live-kpi-total-games">0</div>
+            </div>
+            <div class="live-kpi">
+              <div class="live-kpi-label">本階段進度</div>
+              <div class="live-kpi-value mono" id="live-kpi-stage-games">—</div>
+            </div>
+            <div class="live-kpi">
+              <div class="live-kpi-label">模擬速度</div>
+              <div class="live-kpi-value mono" id="live-kpi-rate">—</div>
+            </div>
+            <div class="live-kpi">
+              <div class="live-kpi-label">本階段預估剩餘</div>
+              <div class="live-kpi-value mono" id="live-kpi-eta">—</div>
+            </div>
+          </div>
+        </div>
         <div class="stage-strip" id="stage-strip"></div>
       </div>
 
@@ -296,6 +324,67 @@
         <div class="card">
           <h3>執行日誌 (最後 200 行)</h3>
           <pre class="log-box" id="monitor-log-box">等待任務啟動...</pre>
+        </div>
+      </div>
+
+      <div class="split-grid">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>當前領先構築 (50 張)</h3>
+              <p class="muted mono" id="live-deck-meta">尚無世代紀錄</p>
+            </div>
+            <button type="button" class="btn-secondary" id="btn-copy-live-deck" disabled>複製 50 張牌表</button>
+          </div>
+          <div class="chip-list" id="live-diff-chips"></div>
+          <div class="table-wrap compact">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="num">張數</th>
+                  <th>卡號 / 名稱</th>
+                  <th class="num">費</th>
+                  <th class="num">反擊</th>
+                </tr>
+              </thead>
+              <tbody id="live-deck-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>各對手即時勝率</h3>
+          <div class="table-wrap compact">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>對手</th>
+                  <th class="num">權重</th>
+                  <th class="num">局數</th>
+                  <th class="num">勝率</th>
+                  <th class="num">先攻 P1</th>
+                  <th class="num">後攻 P2</th>
+                </tr>
+              </thead>
+              <tbody id="live-matchup-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>中途實況回放抽樣 &amp; 回合文字戰報</h3>
+          <a class="link-plain" href="https://daavoo.github.io/open-optcg/#replay" target="_blank" rel="noopener noreferrer">開啟 Open-OPTCG 視覺重播 ↗</a>
+        </div>
+        <div class="inline-row">
+          <select id="select-live-replay" aria-label="選擇中途實況回放"></select>
+          <button type="button" class="btn-secondary" id="btn-load-live-replay" disabled>重新載入戰報</button>
+          <button type="button" class="btn-secondary" id="btn-download-live-replay" disabled>下載 .jsonl</button>
+        </div>
+        <div class="chip-list" id="live-replay-meta"></div>
+        <div class="replay-timeline" id="live-replay-timeline">
+          <p class="muted">等待 Stage 1 演化中途或階段完成後自動錄製抽樣對局…</p>
         </div>
       </div>
     </section>
@@ -410,6 +499,8 @@
             <a class="link-plain" href="https://daavoo.github.io/open-optcg/#replay" target="_blank" rel="noopener noreferrer">開啟 Open OPTCG 重播器 ↗</a>
           </div>
           <div class="replay-list" id="res-replay-list"></div>
+          <div class="chip-list" id="res-replay-meta"></div>
+          <div class="replay-timeline hidden" id="results-replay-viewer"></div>
         </div>
       </div>
     </section>

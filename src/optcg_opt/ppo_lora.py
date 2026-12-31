@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -508,6 +509,7 @@ def train_ppo_lora_pilot(
     cfg: PPOLoRAConfig,
     seed_prefix: str = "ppo",
     rng_seed: int = 42,
+    on_iter: Callable[[int, int, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Fine-tune a PyTorch LoRA pilot on `candidate_decks` with regression guard."""
     if not candidate_decks:
@@ -615,6 +617,8 @@ def train_ppo_lora_pilot(
 
             log_entry = {"iter": it, "lr": lr, **r_stats, **last_metrics}
             iter_logs.append(log_entry)
+            if on_iter is not None:
+                on_iter(it + 1, cfg.iterations, log_entry)
             print(
                 f"[ppo-lora] iter {it + 1}/{cfg.iterations} lr={lr:.2e} "
                 f"rollout_wr={r_stats['rollout_wr']:.3f} dec={int(r_stats['decisions'])} "

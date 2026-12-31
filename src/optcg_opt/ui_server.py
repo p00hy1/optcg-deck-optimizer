@@ -32,6 +32,7 @@ from .config import (
     ConstraintsConfig,
 )
 from .legality import CardCatalog, Deck, DeckValidator
+from .live_progress import compute_deck_diff, parse_replay_timeline
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UI_ASSETS_DIR = Path(__file__).resolve().parent / "ui_assets"
@@ -43,6 +44,7 @@ _ALLOWED_ASSETS = {
 }
 _SAFE_RUN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}\.jsonl$")
+_SAFE_LEADER_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{1,20}$")
 
 _ACTIVE_COLAB_SERVER: ThreadingHTTPServer | None = None
 
@@ -379,7 +381,7 @@ class RunManager:
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
-                return dict(self._state, logs=list(self._logs), stages=[], history=[])
+                return dict(self._state, logs=list(self._logs), stages=[], history=[], live=None)
             self._state["status"] = "stopping"
             pgid = None
             try:
@@ -411,9 +413,54 @@ class RunManager:
             self._log_thread.join(timeout=2.0)
         return self.status()
 
-    def _inspect_checkpoints(self, work_dir_str: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _fallback_leading_deck(self, ckpt_dir: Path) -> dict[str, Any] | None:
+        polish = _load_json_safe(ckpt_dir / "polish.json")
+        if polish and isinstance(polish.get("champion"), dict):
+            ch = polish["champion"]
+            if ch.get("leader") and isinstance(ch.get("cards"), dict):
+                return {
+                    "deck_id": f"{ch['leader']}-polish",
+                    "leader": str(ch["leader"]),
+                    "stage": "polish",
+                    "gen": len(polish.get("log") or []),
+                    "weighted_wr": None,
+                    "weighted_se": None,
+                    "score": None,
+                    "total_games": None,
+                    "cards": dict(ch["cards"]),
+                    "per_matchup": [],
+                }
+        ga_candidates: list[Path] = sorted(ckpt_dir.glob("stage3_ga_c*.json"), reverse=True)
+        if (ckpt_dir / "stage1_ga.json").is_file():
+            ga_candidates.append(ckpt_dir / "stage1_ga.json")
+        for p in ga_candidates:
+            data = _load_json_safe(p)
+            if not data or not isinstance(data.get("best_deck"), dict):
+                continue
+            bd = data["best_deck"]
+            if not bd.get("leader") or not isinstance(bd.get("cards"), dict):
+                continue
+            hist = data.get("history") or []
+            last_h = hist[-1] if hist else {}
+            return {
+                "deck_id": str(last_h.get("best_deck_id") or f"{bd['leader']}-ga"),
+                "leader": str(bd["leader"]),
+                "stage": str(data.get("stage") or p.stem),
+                "gen": int(data.get("completed_generations") or 0),
+                "weighted_wr": data.get("best_wr"),
+                "weighted_se": last_h.get("best_se"),
+                "score": data.get("best_score"),
+                "total_games": None,
+                "cards": dict(bd["cards"]),
+                "per_matchup": list(data.get("best_per_matchup") or []),
+            }
+        return None
+
+    def _inspect_checkpoints(
+        self, work_dir_str: str | None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
         if not work_dir_str:
-            return [], []
+            return [], [], None
         work_dir = Path(work_dir_str)
         ckpt_dir = work_dir / "checkpoints"
         history: list[dict[str, Any]] = []
@@ -426,6 +473,33 @@ class RunManager:
                 s3_ga = _load_json_safe(p)
                 if s3_ga and isinstance(s3_ga.get("history"), list):
                     history.extend(s3_ga["history"])
+            live = _load_json_safe(ckpt_dir / "live_status.json")
+            if live is None:
+                fb_deck = self._fallback_leading_deck(ckpt_dir)
+                if fb_deck is not None:
+                    live = {
+                        "leader": fb_deck["leader"],
+                        "stage_id": fb_deck["stage"],
+                        "stage_label": fb_deck["stage"],
+                        "stage_games_done": 0,
+                        "stage_games_total": None,
+                        "stage_pct": None,
+                        "games_per_sec": 0.0,
+                        "stage_eta_s": None,
+                        "total_games_done": 0,
+                        "detail": "由既有 Checkpoint 推斷當前領先構築",
+                        "leading_deck": fb_deck,
+                        "live_replays": [],
+                        "finished": False,
+                    }
+            elif live.get("leading_deck") is None:
+                fb_deck = self._fallback_leading_deck(ckpt_dir)
+                if fb_deck is not None:
+                    live = dict(live, leading_deck=fb_deck)
+
+            active_stage_id = str((live or {}).get("stage_id") or "")
+            if active_stage_id.startswith("stage3_ga"):
+                active_stage_id = "stage3_ga"
             stages = [
                 {"id": "stage1_screening", "label": "Stage 1 快篩", "done": (ckpt_dir / "stage1_screening.json").is_file()},
                 {"id": "stage1_ga", "label": "Stage 1 演化", "done": (ckpt_dir / "stage1_ga.json").is_file()},
@@ -435,20 +509,39 @@ class RunManager:
                 {"id": "heldout_validation", "label": "獨立種子驗證", "done": (ckpt_dir / "heldout_validation.json").is_file()},
                 {"id": "attribution", "label": "單卡歸因與報表", "done": (ckpt_dir / "attribution.json").is_file() and (work_dir / "reports" / "summary.json").is_file()},
             ]
-            return stages, history
+            for sg in stages:
+                sg["active"] = (not sg["done"]) and (sg["id"] == active_stage_id)
+            return stages, history, live
 
         # Multi-leader fallback progress
+        live_candidates: list[tuple[float, Path]] = []
+        for pattern in ("rounds/*/leaders/*/checkpoints/live_status.json", "leaders/*/checkpoints/live_status.json"):
+            for p in work_dir.glob(pattern):
+                if p.is_file():
+                    try:
+                        live_candidates.append((p.stat().st_mtime, p))
+                    except OSError:
+                        pass
+        live_multi: dict[str, Any] | None = None
+        if live_candidates:
+            live_candidates.sort(key=lambda pair: -pair[0])
+            best_p = live_candidates[0][1]
+            loaded = _load_json_safe(best_p)
+            if loaded is not None:
+                active_leader = best_p.parent.parent.name
+                live_multi = dict(loaded, active_leader=active_leader)
+
         multi_state = _load_json_safe(work_dir / "multi_state.json")
         multi_summary = _load_json_safe(work_dir / "multi_leader_summary.json")
         if multi_state or multi_summary:
             completed_rounds = int((multi_state or {}).get("completed_rounds", 0))
             stages = [
-                {"id": "multi_rounds", "label": f"動態 Meta 輪次 ({completed_rounds})", "done": completed_rounds > 0},
-                {"id": "multi_h2h", "label": "跨領航對戰矩陣", "done": multi_summary is not None},
-                {"id": "multi_dashboard", "label": "多領航儀表板", "done": (work_dir / "multi_leader_dashboard.html").is_file()},
+                {"id": "multi_rounds", "label": f"動態 Meta 輪次 ({completed_rounds})", "done": completed_rounds > 0, "active": completed_rounds == 0},
+                {"id": "multi_h2h", "label": "跨領航對戰矩陣", "done": multi_summary is not None, "active": completed_rounds > 0 and multi_summary is None},
+                {"id": "multi_dashboard", "label": "多領航儀表板", "done": (work_dir / "multi_leader_dashboard.html").is_file(), "active": multi_summary is not None and not (work_dir / "multi_leader_dashboard.html").is_file()},
             ]
-            return stages, history
-        return [], history
+            return stages, history, live_multi
+        return [], history, live_multi
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -460,9 +553,10 @@ class RunManager:
             snap["elapsed_s"] = max(0.0, (ended if ended is not None else time.time()) - started)
         else:
             snap["elapsed_s"] = 0.0
-        stages, history = self._inspect_checkpoints(snap.get("work_dir"))
+        stages, history, live = self._inspect_checkpoints(snap.get("work_dir"))
         snap["stages"] = stages
         snap["history"] = history
+        snap["live"] = live
         snap["logs"] = logs
         return snap
 
@@ -484,9 +578,111 @@ class UIContext:
         if not catalog_path.is_file():
             raise FileNotFoundError(f"Missing legality catalog at {catalog_path}")
         self.catalog = CardCatalog.from_json(catalog_path)
+        assets_data = _load_json_safe(self.artifacts_dir / "compact-assets.json")
+        raw_decks = (assets_data or {}).get("decks")
+        self.assets_decks: dict[str, Any] = raw_decks if isinstance(raw_decks, dict) else {}
         self.models_dir = self.artifacts_dir / "models" / "model-v74-ppo"
         self.run_manager = RunManager(self.artifacts_dir, self.runs_dir)
         self._run_cmd_factory = run_cmd_factory
+
+    def _enrich_leading_deck(self, ld: dict[str, Any]) -> dict[str, Any]:
+        leader = str(ld.get("leader") or "").upper()
+        cards_raw = ld.get("cards") if isinstance(ld.get("cards"), dict) else {}
+        cards = {str(k).upper(): int(v) for k, v in cards_raw.items() if int(v) > 0}
+        card_rows: list[dict[str, Any]] = []
+        for cid, qty in sorted(cards.items()):
+            info = self.catalog.cards.get(cid)
+            card_rows.append(
+                {
+                    "card_id": cid,
+                    "name": info.name if info is not None else cid,
+                    "qty": qty,
+                    "cost": info.cost if info is not None else None,
+                    "counter": info.counter if info is not None else None,
+                    "category": info.category if info is not None else "",
+                }
+            )
+        card_rows.sort(key=lambda r: (r["cost"] if r["cost"] is not None else 99, r["card_id"]))
+        out = dict(ld)
+        out["card_rows"] = card_rows
+        if not out.get("sim_text") and leader and cards:
+            out["sim_text"] = Deck(leader=leader, cards=cards).to_sim_text()
+        if not isinstance(out.get("diff_vs_human"), dict) and leader and cards:
+            human = self.catalog.default_community_deck(leader)
+            out["diff_vs_human"] = compute_deck_diff(Deck(leader=leader, cards=cards), human, self.catalog)
+        return out
+
+    def run_status_payload(self) -> dict[str, Any]:
+        snap = self.run_manager.status()
+        live = snap.get("live")
+        if isinstance(live, dict):
+            live_copy = dict(live)
+            if snap.get("run_name"):
+                live_copy["run_name"] = snap["run_name"]
+            ld = live_copy.get("leading_deck")
+            if isinstance(ld, dict):
+                live_copy["leading_deck"] = self._enrich_leading_deck(ld)
+            snap["live"] = live_copy
+        return snap
+
+    def resolve_replay_path(
+        self,
+        run_name: str,
+        filename: str,
+        *,
+        scope: str = "final",
+        leader: str | None = None,
+    ) -> Path | None:
+        if not _is_safe_run_name(run_name) or not _SAFE_FILENAME_RE.match(filename) or ".." in filename:
+            return None
+        if scope not in ("live", "final"):
+            return None
+        if scope == "final":
+            candidate = _safe_child_path(self.runs_dir, run_name, "reports", "replays", filename)
+            return candidate if candidate is not None and candidate.is_file() else None
+
+        run_dir = _safe_child_path(self.runs_dir, run_name)
+        if run_dir is None or not run_dir.is_dir():
+            return None
+        leader_clean = leader.strip().upper() if leader else ""
+        if leader_clean:
+            if not _SAFE_LEADER_RE.match(leader_clean):
+                return None
+            direct = _safe_child_path(self.runs_dir, run_name, "leaders", leader_clean, "checkpoints", "live_replays", filename)
+            if direct is not None and direct.is_file():
+                return direct
+            rounds_dir = _safe_child_path(self.runs_dir, run_name, "rounds")
+            if rounds_dir is not None and rounds_dir.is_dir():
+                round_matches = sorted(
+                    rounds_dir.glob(f"*/leaders/{leader_clean}/checkpoints/live_replays/{filename}"),
+                    reverse=True,
+                )
+                for m in round_matches:
+                    resolved = m.resolve()
+                    if resolved.is_relative_to(self.runs_dir.resolve()) and resolved.is_file():
+                        return resolved
+            return None
+
+        single = _safe_child_path(self.runs_dir, run_name, "checkpoints", "live_replays", filename)
+        if single is not None and single.is_file():
+            return single
+        # Fallback scan if leader wasn't passed for a multi-leader run
+        matches: list[tuple[float, Path]] = []
+        for pattern in (
+            "rounds/*/leaders/*/checkpoints/live_replays",
+            "leaders/*/checkpoints/live_replays",
+        ):
+            for d in run_dir.glob(pattern):
+                cand = _safe_child_path(d, filename)
+                if cand is not None and cand.is_file() and cand.is_relative_to(self.runs_dir.resolve()):
+                    try:
+                        matches.append((cand.stat().st_mtime, cand))
+                    except OSError:
+                        pass
+        if matches:
+            matches.sort(key=lambda pair: -pair[0])
+            return matches[0][1]
+        return None
 
     def bootstrap_payload(self) -> dict[str, Any]:
         leaders: list[dict[str, Any]] = []
@@ -762,14 +958,14 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/runs/status":
-                self._send_json(HTTPStatus.OK, ctx.run_manager.status())
+                self._send_json(HTTPStatus.OK, ctx.run_status_payload())
                 return
 
             if path == "/api/runs/list":
                 self._send_json(HTTPStatus.OK, {"runs": ctx.list_runs_payload()})
                 return
 
-            # /api/runs/<run_name>/summary | /dashboard | /replays/<filename>
+            # /api/runs/<run_name>/summary | /dashboard | /replays/<file> | /live-replays/<file> | /replay-timeline
             if path.startswith("/api/runs/"):
                 rest = path[len("/api/runs/") :].split("/")
                 if len(rest) == 2 and rest[1] == "summary":
@@ -803,13 +999,58 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Dashboard HTML not found."})
                     return
 
+                if len(rest) == 2 and rest[1] == "replay-timeline":
+                    run_name = rest[0]
+                    scope = (qs.get("scope") or ["final"])[0].strip().lower()
+                    filename = (qs.get("file") or [""])[0].strip()
+                    leader_opt = (qs.get("leader") or [""])[0].strip() or None
+                    if (
+                        not _is_safe_run_name(run_name)
+                        or scope not in ("live", "final")
+                        or not _SAFE_FILENAME_RE.match(filename)
+                        or ".." in filename
+                        or (leader_opt is not None and not _SAFE_LEADER_RE.match(leader_opt.upper()))
+                    ):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid replay timeline query."})
+                        return
+                    replay_path = ctx.resolve_replay_path(run_name, filename, scope=scope, leader=leader_opt)
+                    if replay_path is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Replay file not found."})
+                        return
+                    timeline = parse_replay_timeline(
+                        replay_path.read_text(encoding="utf-8"),
+                        ctx.catalog,
+                        ctx.assets_decks,
+                    )
+                    self._send_json(HTTPStatus.OK, timeline)
+                    return
+
+                if len(rest) == 3 and rest[1] == "live-replays":
+                    run_name, filename = rest[0], rest[2]
+                    leader_opt = (qs.get("leader") or [""])[0].strip() or None
+                    if (
+                        not _is_safe_run_name(run_name)
+                        or not _SAFE_FILENAME_RE.match(filename)
+                        or ".." in filename
+                        or (leader_opt is not None and not _SAFE_LEADER_RE.match(leader_opt.upper()))
+                    ):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid live replay path."})
+                        return
+                    replay_path = ctx.resolve_replay_path(run_name, filename, scope="live", leader=leader_opt)
+                    if replay_path is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Live replay file not found."})
+                        return
+                    ctype = mimetypes.guess_type(filename)[0] or "application/x-ndjson"
+                    self._send_bytes(HTTPStatus.OK, ctype, replay_path.read_bytes(), download_name=filename)
+                    return
+
                 if len(rest) == 3 and rest[1] == "replays":
                     run_name, filename = rest[0], rest[2]
                     if not _is_safe_run_name(run_name) or not _SAFE_FILENAME_RE.match(filename) or ".." in filename:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid replay path."})
                         return
-                    replay_path = _safe_child_path(ctx.runs_dir, run_name, "reports", "replays", filename)
-                    if replay_path is None or not replay_path.is_file():
+                    replay_path = ctx.resolve_replay_path(run_name, filename, scope="final")
+                    if replay_path is None:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Replay file not found."})
                         return
                     ctype = mimetypes.guess_type(filename)[0] or "application/x-ndjson"

@@ -242,3 +242,128 @@ def test_colab_notebook_cell_3b_handles_sys_path_and_prereqs():
     idx_import = cell3b.index("from optcg_opt.ui_server import launch_colab_ui")
     assert idx_insert < idx_import
 
+
+def test_live_status_leading_deck_and_replay_timeline_endpoints(ui_url):
+    base, runs_dir = ui_url
+    run_name = "demo_live_run"
+    ckpt = runs_dir / run_name / "checkpoints"
+    replays = ckpt / "live_replays"
+    replays.mkdir(parents=True)
+
+    sample_jsonl = (
+        json.dumps(
+            {
+                "kind": "header",
+                "version": 2,
+                "config": {
+                    "p1Deck": "OP18-060-demo",
+                    "p2Deck": "OP09-042#0",
+                    "p1CustomDeck": {
+                        "id": "OP18-060-demo",
+                        "leader": "OP18-060",
+                        "cards": {"OP18-084": 4, "OP18-093": 5},
+                    },
+                    "seed": "live-1",
+                },
+                "scorer": {"seat": "p1", "won": True, "opponent": "OP09-042#0"},
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "kind": "decision",
+                "revision": 0,
+                "turn": 1,
+                "player": "p1",
+                "actionId": "r0:play:1:p1-card-1",
+            }
+        )
+        + "\n"
+    )
+    (replays / "s1_g1_sample.jsonl").write_text(sample_jsonl, encoding="utf-8")
+    (ckpt / "live_status.json").write_text(
+        json.dumps(
+            {
+                "leader": "OP18-060",
+                "total_games_done": 120,
+                "finished": False,
+                "stage_id": "stage1_ga",
+                "stage_label": "Stage 1 演化",
+                "stage_games_done": 80,
+                "stage_games_total": 160,
+                "stage_pct": 50.0,
+                "games_per_sec": 20.0,
+                "stage_eta_s": 4.0,
+                "detail": "gen 1/2",
+                "leading_deck": {
+                    "deck_id": "OP18-060-demo",
+                    "leader": "OP18-060",
+                    "stage": "stage1_ga",
+                    "gen": 1,
+                    "weighted_wr": 0.6,
+                    "weighted_se": 0.04,
+                    "cards": {"OP18-084": 4, "OP18-093": 5},
+                    "per_matchup": [],
+                },
+                "live_replays": [
+                    {
+                        "filename": "s1_g1_sample.jsonl",
+                        "stage": "s1_g1",
+                        "label": "Stage 1 世代 1",
+                        "opponent_id": "OP09-042#0",
+                        "opponent_name": "Buggy (U)",
+                        "cand_seat": "p1",
+                        "won": True,
+                        "turns": 1,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code_s, _ = _http_post(
+        f"{base}/api/runs/start",
+        {"run_name": run_name, "mode": "single", "leader": "OP18-060"},
+    )
+    assert code_s == 202
+    try:
+        c_st, raw_st, _ = _http_get(f"{base}/api/runs/status")
+        assert c_st == 200
+        st = json.loads(raw_st)
+        live = st["live"]
+        assert live["stage_pct"] == 50.0
+        assert live["run_name"] == run_name
+        card_rows = live["leading_deck"]["card_rows"]
+        assert any(r["card_id"] == "OP18-093" and r["qty"] == 5 for r in card_rows)
+        assert any(sg["id"] == "stage1_ga" and sg["active"] is True for sg in st["stages"])
+
+        c_dl, dl_body, _ = _http_get(f"{base}/api/runs/{run_name}/live-replays/s1_g1_sample.jsonl")
+        assert c_dl == 200 and "p1-card-1" in dl_body
+
+        c_tl, raw_tl, _ = _http_get(
+            f"{base}/api/runs/{run_name}/replay-timeline?scope=live&file=s1_g1_sample.jsonl"
+        )
+        assert c_tl == 200
+        tl = json.loads(raw_tl)
+        assert "Saint Gunko" in tl["meta"]["p1_leader"]
+        assert "OP18-084" in tl["turns"][0]["actions"][0]["text"]
+
+        c_fin, raw_fin, _ = _http_get(
+            f"{base}/api/runs/demo_op18_060/replay-timeline?scope=final&file=match_1.jsonl"
+        )
+        assert c_fin == 200 and "meta" in json.loads(raw_fin)
+
+        # Traversal & invalid scope guards
+        for bad_url in (
+            f"{base}/api/runs/{run_name}/live-replays/..%2F..%2Flive_status.json",
+            f"{base}/api/runs/{run_name}/replay-timeline?scope=bogus&file=s1_g1_sample.jsonl",
+            f"{base}/api/runs/{run_name}/replay-timeline?scope=live&file=..%2Fsecret.jsonl",
+            f"{base}/api/runs/{run_name}/live-replays/s1_g1_sample.jsonl?leader=..%2Fbad",
+        ):
+            bad_code, _, _ = _http_get(bad_url)
+            assert bad_code in (400, 403, 404), f"Expected rejection for {bad_url}, got {bad_code}"
+    finally:
+        _http_post(f"{base}/api/runs/stop", {})
+
+

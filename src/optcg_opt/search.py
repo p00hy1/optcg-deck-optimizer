@@ -18,6 +18,7 @@ from .advanced_search import (
 from .analysis import paired_difference
 from .evaluator import EvalResult, PairedEvaluator
 from .legality import CardInfo, Deck, DeckValidator
+from .live_progress import serialize_matchups
 from .model import CompactScorerPyTorch, LoadedPackMeta
 
 _VALID_SEARCH_MODES = ("hybrid_bandit", "classic")
@@ -145,6 +146,7 @@ def screen_full_pool(
     candidate_meta: LoadedPackMeta | None = None,
     max_cards: int | None = None,
     chunk_size: int = 24,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, float], list[str], Deck]:
     """Phase 1: screen the full Standard-legal color pool for marginal card value."""
     rng = random.Random(rng_seed)
@@ -185,7 +187,23 @@ def screen_full_pool(
         if probe is not None:
             probes.append((card, probe, already_maxed))
 
+    planned_games_total = (1 + len(probes)) * screen_seeds * 2
+    if on_progress is not None:
+        on_progress(
+            {
+                "round": 1,
+                "rounds": 1,
+                "cards_done": 0,
+                "cards_total": len(probes),
+                "round_seeds": screen_seeds,
+                "top_card": None,
+                "top_delta": 0.0,
+                "planned_games_total": planned_games_total,
+            }
+        )
+
     scores: dict[str, float] = {c.card_number: 0.0 for c in pool}
+    probed_ids: set[str] = set()
     for start in range(0, len(probes), chunk_size):
         chunk = probes[start : start + chunk_size]
         res_list = evaluator.evaluate_many(
@@ -199,6 +217,30 @@ def screen_full_pool(
             diff = paired_difference(res.per_game_outcomes, anchor_res.per_game_outcomes)
             # If probe removed a maxed anchor card, negate delta so positive always means "card helps"
             scores[card.card_number] = -diff.delta if already_maxed else diff.delta
+            probed_ids.add(card.card_number)
+
+        cards_done = min(len(probes), start + len(chunk))
+        best_cid, best_delta = max(
+            ((cid, scores[cid]) for cid in probed_ids),
+            key=lambda kv: (kv[1], kv[0]),
+        )
+        print(
+            f"[stage1-screen] cards {cards_done}/{len(probes)} · best={best_cid} ({best_delta:+.3f})",
+            flush=True,
+        )
+        if on_progress is not None:
+            on_progress(
+                {
+                    "round": 1,
+                    "rounds": 1,
+                    "cards_done": cards_done,
+                    "cards_total": len(probes),
+                    "round_seeds": screen_seeds,
+                    "top_card": best_cid,
+                    "top_delta": best_delta,
+                    "planned_games_total": planned_games_total,
+                }
+            )
 
     ranked = sorted(scores.keys(), key=lambda cid: (-scores[cid], cid))
     return scores, ranked, anchor
@@ -407,6 +449,8 @@ def run_ga_search(
     search_mode: str = "hybrid_bandit",
     objective: str = "weighted",
     minimax_alpha: float = 0.25,
+    on_halving_round: Callable[[int, int, int, int, int], None] | None = None,
+    on_gen_complete: Callable[[int, Deck, EvalResult, float, Deck, EvalResult | None], None] | None = None,
 ) -> dict[str, Any]:
     """Run paired-seed evolutionary search with Successive Halving and generation checkpoints."""
     mode = _normalize_search_mode(search_mode)
@@ -441,6 +485,12 @@ def run_ga_search(
         best_wr = -1.0
         best_score = -1.0
         elite_decks = list(population[:elites])
+    best_result: EvalResult | None = None
+    best_per_matchup: list[dict[str, Any]] | None = (
+        list(resume_state["best_per_matchup"])
+        if resume_state is not None and isinstance(resume_state.get("best_per_matchup"), list)
+        else None
+    )
 
     stages = [max(1, int(s)) for s in halving_seeds]
     if not stages:
@@ -452,6 +502,8 @@ def run_ga_search(
         last_results: list[tuple[Deck, EvalResult]] = []
 
         for s_idx, n_seeds in enumerate(stages):
+            if on_halving_round is not None:
+                on_halving_round(gen, s_idx, len(stages), len(survivors), n_seeds)
             res_list = evaluator.evaluate_many(
                 survivors,
                 n_seeds,
@@ -492,6 +544,8 @@ def run_ga_search(
             best_score = gen_best_score
             best_wr = gen_best_res.weighted_wr
             best_deck = gen_best_deck.copy()
+            best_result = gen_best_res
+            best_per_matchup = serialize_matchups(gen_best_res.per_matchup)
 
         if mode == "hybrid_bandit":
             elite_decks = [
@@ -529,6 +583,8 @@ def run_ga_search(
             f"mean={mean_wr:.3f} uniq_cards={uniq_cards}",
             flush=True,
         )
+        if on_gen_complete is not None:
+            on_gen_complete(gen, gen_best_deck, gen_best_res, gen_best_score, best_deck, best_result)
 
         # Build next generation
         next_pop: list[Deck] = [d.copy() for d in elite_decks]
@@ -572,6 +628,7 @@ def run_ga_search(
             "best_deck": _deck_to_dict(best_deck),
             "best_wr": best_wr,
             "best_score": best_score,
+            "best_per_matchup": best_per_matchup,
             "objective": obj,
             "search_mode": mode,
             "history": history,
@@ -588,6 +645,7 @@ def run_ga_search(
         "best_deck": _deck_to_dict(best_deck),
         "best_wr": best_wr,
         "best_score": best_score,
+        "best_per_matchup": best_per_matchup,
         "objective": obj,
         "search_mode": mode,
         "history": history,
@@ -612,6 +670,7 @@ def run_coordinate_polish(
     search_mode: str = "hybrid_bandit",
     objective: str = "weighted",
     minimax_alpha: float = 0.25,
+    on_step_complete: Callable[[int, Deck, EvalResult, dict[str, Any]], None] | None = None,
 ) -> tuple[Deck, list[dict[str, Any]]]:
     """Phase 3: greedy +1/-1 copy polish adopting changes under paired statistical gates."""
     _normalize_search_mode(search_mode)
@@ -677,7 +736,7 @@ def run_coordinate_polish(
         base_min_wr, base_worst_opp = _min_matchup_wr(base_res)
 
         best_move: tuple[
-            str, str, Deck, float, float, float, float, float | None, float
+            str, str, Deck, EvalResult, float, float, float, float, float | None, float
         ] | None = None
         for (drop_id, add_id, cand), res in zip(neighbors, results[1:]):
             diff = paired_difference(res.per_game_outcomes, base_res.per_game_outcomes)
@@ -711,6 +770,7 @@ def run_coordinate_polish(
                     drop_id,
                     add_id,
                     cand,
+                    res,
                     diff.delta,
                     diff.se,
                     diff.z_score,
@@ -720,15 +780,16 @@ def run_coordinate_polish(
                 )
             else:
                 prev_key = (
-                    (best_move[3], best_move[6] - base_obj)
+                    (best_move[4], best_move[7] - base_obj)
                     if obj == "weighted"
-                    else (best_move[6] - base_obj, best_move[3])
+                    else (best_move[7] - base_obj, best_move[4])
                 )
                 if rank_key > prev_key:
                     best_move = (
                         drop_id,
                         add_id,
                         cand,
+                        res,
                         diff.delta,
                         diff.se,
                         diff.z_score,
@@ -742,6 +803,7 @@ def run_coordinate_polish(
             drop_id,
             add_id,
             cand,
+            cand_res,
             delta,
             se,
             z_score,
@@ -785,6 +847,8 @@ def run_coordinate_polish(
             f"obj={base_obj:.4f}->{cand_obj:.4f} accepted={accepted}",
             flush=True,
         )
+        if on_step_complete is not None:
+            on_step_complete(step, cand if accepted else current, cand_res if accepted else base_res, entry)
         if not accepted:
             break
         current = cand

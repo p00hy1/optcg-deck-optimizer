@@ -5,7 +5,9 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -297,6 +299,7 @@ class PairedEvaluator:
         batch_size: int = 256,
         use_amp: bool | None = None,
         max_gpu_specialists: int = 6,
+        on_games_delta: Callable[[int, int, int], None] | None = None,
     ) -> None:
         self.env = env
         self.catalog = catalog
@@ -311,6 +314,7 @@ class PairedEvaluator:
             else autocast_bfloat16_enabled(device, bool(use_amp))
         )
         self.max_gpu_specialists = max(1, int(max_gpu_specialists))
+        self.on_games_delta = on_games_delta
         self._max_cpu_specialists = max(24, self.max_gpu_specialists * 2)
         self._evicted_since_empty_cache = False
         self.env_card_rows: dict[str, int] = env.assets()["cardRows"]
@@ -553,6 +557,22 @@ class PairedEvaluator:
         active_meta: dict[int, dict[str, Any]] = {}
         active_obs: dict[int, dict[str, Any]] = {}
         card_track: dict[int, dict[str, Any]] = {}
+        batch_total = len(jobs)
+        batch_done = 0
+        unflushed = 0
+        last_cb_t = time.monotonic()
+
+        def _emit_games(force: bool = False) -> None:
+            nonlocal unflushed, last_cb_t
+            cb = self.on_games_delta
+            if cb is None or unflushed <= 0:
+                return
+            now_m = time.monotonic()
+            if force or (now_m - last_cb_t) >= 0.75 or batch_done >= batch_total:
+                delta = unflushed
+                unflushed = 0
+                last_cb_t = now_m
+                cb(delta, batch_done, batch_total)
 
         def _register_card_track(slot_id: int) -> None:
             if track_cards:
@@ -564,6 +584,9 @@ class PairedEvaluator:
                 }
 
         def _record_done(job: dict[str, Any], res: dict[str, Any]) -> None:
+            nonlocal batch_done, unflushed
+            batch_done += 1
+            unflushed += 1
             d_idx = job["d_idx"]
             opp: MetaOpponent = job["opp"]
             cand_seat = job["cand_seat"]
@@ -630,6 +653,7 @@ class PairedEvaluator:
 
         try:
             _fill_slots()
+            _emit_games()
 
             # Main batched step loop
             while active_obs:
@@ -730,9 +754,12 @@ class PairedEvaluator:
                     else:
                         active_obs[sid] = res
 
-                if finished_count > 0 and job_cursor < len(jobs):
-                    _fill_slots()
+                if finished_count > 0:
+                    if job_cursor < len(jobs):
+                        _fill_slots()
+                    _emit_games()
         finally:
+            _emit_games(force=True)
             card_track.clear()
             if self.device.type == "cuda" and self._evicted_since_empty_cache:
                 torch.cuda.empty_cache()

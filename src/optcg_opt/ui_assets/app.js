@@ -17,6 +17,12 @@
     resultsData: null,
     matchupSort: { key: "win_rate", dir: -1 },
     attrSort: { key: "ablation_delta_wr", dir: -1 },
+    liveDeckSimText: "",
+    liveRunName: "",
+    liveActiveLeader: "",
+    liveReplayKey: "",
+    selectedLiveReplay: "",
+    lastAutoReplay: "",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -657,6 +663,234 @@
     state.pollTimer = setTimeout(pollRunStatus, 2000);
   }
 
+  function fmtEta(sec) {
+    if (sec === null || sec === undefined || Number.isNaN(Number(sec)) || !Number.isFinite(Number(sec))) return "—";
+    const s = Math.max(0, Math.round(Number(sec)));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const remS = s % 60;
+    if (m < 60) return `${m}m ${String(remS).padStart(2, "0")}s`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m`;
+  }
+
+  function renderLiveProgress(live) {
+    if (!live) {
+      $("live-stage-label").textContent = "待機中";
+      $("live-stage-pct").textContent = "—";
+      $("live-progress-fill").style.width = "0%";
+      $("live-detail-line").textContent = "啟動任務後會即時顯示對局計數、速度與預估剩餘時間。";
+      $("live-kpi-total-games").textContent = "0";
+      $("live-kpi-stage-games").textContent = "—";
+      $("live-kpi-rate").textContent = "—";
+      $("live-kpi-eta").textContent = "—";
+      return;
+    }
+    const leaderTag = live.active_leader ? `[${live.active_leader}] ` : "";
+    $("live-stage-label").textContent = `${leaderTag}${live.stage_label || live.stage_id || "執行中"}`;
+    const hasPct = live.stage_pct !== null && live.stage_pct !== undefined && Number.isFinite(Number(live.stage_pct));
+    const pct = hasPct ? Math.max(0, Math.min(100, Number(live.stage_pct))) : 0;
+    $("live-stage-pct").textContent = hasPct ? `${pct.toFixed(1)}%` : "進行中";
+    $("live-progress-fill").style.width = hasPct ? `${pct.toFixed(1)}%` : "15%";
+    $("live-detail-line").textContent = live.detail || "批次模擬對局進行中…";
+
+    const totalDone = Number(live.total_games_done || 0);
+    $("live-kpi-total-games").textContent = totalDone.toLocaleString();
+    const sDone = Number(live.stage_games_done || 0);
+    const sTotal = live.stage_games_total;
+    $("live-kpi-stage-games").textContent = (sTotal !== null && sTotal !== undefined && Number(sTotal) > 0)
+      ? `${sDone.toLocaleString()} / ${Number(sTotal).toLocaleString()}`
+      : (sDone > 0 ? sDone.toLocaleString() : "—");
+    const rate = Number(live.games_per_sec || 0);
+    $("live-kpi-rate").textContent = rate > 0 ? `${rate.toFixed(1)} 場/秒` : "—";
+    $("live-kpi-eta").textContent = live.finished ? "完成" : fmtEta(live.stage_eta_s);
+  }
+
+  function renderLiveLeadingDeck(live) {
+    const ld = live && live.leading_deck ? live.leading_deck : null;
+    const meta = $("live-deck-meta");
+    const diffBox = $("live-diff-chips");
+    const deckBody = $("live-deck-tbody");
+    const matchBody = $("live-matchup-tbody");
+    const copyBtn = $("btn-copy-live-deck");
+    clear(diffBox);
+    clear(deckBody);
+    clear(matchBody);
+    if (!ld) {
+      meta.textContent = "尚無世代紀錄";
+      state.liveDeckSimText = "";
+      copyBtn.disabled = true;
+      return;
+    }
+    state.liveDeckSimText = ld.sim_text || "";
+    copyBtn.disabled = !state.liveDeckSimText;
+    const wrTxt = ld.weighted_wr !== null && ld.weighted_wr !== undefined
+      ? ` · WR ${fmtPct(ld.weighted_wr, 2)}${ld.weighted_se !== null && ld.weighted_se !== undefined ? ` (±${(Number(ld.weighted_se) * 100).toFixed(1)}%)` : ""}`
+      : "";
+    const genTxt = ld.gen !== null && ld.gen !== undefined ? ` G${ld.gen}` : "";
+    meta.textContent = `${ld.deck_id || ld.leader} · ${ld.stage || ""}${genTxt}${wrTxt}`;
+
+    const diff = ld.diff_vs_human;
+    if (diff && diff.has_baseline) {
+      (diff.added || []).slice(0, 6).forEach((it) => {
+        diffBox.appendChild(el("span", { class: "diff-chip add", title: it.name }, `+${it.delta} ${it.card_id}`));
+      });
+      (diff.changed || []).slice(0, 6).forEach((it) => {
+        const sign = it.delta > 0 ? "+" : "";
+        diffBox.appendChild(el("span", { class: "diff-chip chg", title: it.name }, `${it.card_id} ${it.from_qty}→${it.to_qty} (${sign}${it.delta})`));
+      });
+      (diff.removed || []).slice(0, 6).forEach((it) => {
+        diffBox.appendChild(el("span", { class: "diff-chip rem", title: it.name }, `${it.delta} ${it.card_id}`));
+      });
+      if (!(diff.added || []).length && !(diff.changed || []).length && !(diff.removed || []).length) {
+        diffBox.appendChild(el("span", { class: "chip" }, "與上位基準完全相同"));
+      }
+    }
+
+    (ld.card_rows || []).forEach((r) => {
+      const tr = el("tr");
+      tr.append(
+        el("td", { class: "num mono" }, `${r.qty}×`),
+        el("td", {}, `${r.card_id} ${r.name}`),
+        el("td", { class: "num" }, r.cost ?? "—"),
+        el("td", { class: "num" }, r.counter !== null && r.counter !== undefined ? r.counter : "—"),
+      );
+      deckBody.appendChild(tr);
+    });
+
+    (ld.per_matchup || []).forEach((m) => {
+      const tr = el("tr");
+      const nameTd = el("td");
+      nameTd.appendChild(document.createTextNode(`${m.opponent_name} `));
+      if (m.is_mirror) nameTd.appendChild(el("span", { class: "chip warn" }, "Mirror"));
+      tr.append(
+        nameTd,
+        el("td", { class: "num" }, fmtPct(m.weight)),
+        el("td", { class: "num" }, String(m.games || 0)),
+        el("td", { class: "num mono" }, fmtPct(m.win_rate)),
+        el("td", { class: "num mono" }, m.p1_games ? fmtPct(m.p1_win_rate) : "—"),
+        el("td", { class: "num mono" }, m.p2_games ? fmtPct(m.p2_win_rate) : "—"),
+      );
+      matchBody.appendChild(tr);
+    });
+  }
+
+  const ACTION_LABELS = {
+    play: "打出",
+    attack: "攻擊",
+    counter: "反擊",
+    activate: "發動",
+    block: "阻擋",
+    attach: "貼 DON",
+    effect: "效果",
+    mulligan: "起手",
+    pass: "過回合",
+    other: "行動",
+  };
+
+  function renderReplayTimeline(container, metaBox, tl) {
+    clear(metaBox);
+    clear(container);
+    container.classList.remove("hidden");
+    const m = tl.meta || {};
+    const outcome = m.won === true ? "勝" : (m.won === false ? "敗" : "—");
+    metaBox.append(
+      el("span", { class: m.won ? "chip ok" : "chip warn" }, `AI ${outcome} (${(m.cand_seat || "p1").toUpperCase()})`),
+      el("span", { class: "chip" }, `P1: ${m.p1_leader || m.p1_deck || "?"}`),
+      el("span", { class: "chip" }, `P2: ${m.p2_leader || m.p2_deck || "?"}`),
+      el("span", { class: "chip" }, `共 ${m.total_turns || 0} 回合 / ${m.total_decisions || 0} 決策`),
+    );
+    const c = tl.counts || {};
+    if (c.play || c.attack || c.counter) {
+      metaBox.appendChild(el("span", { class: "chip" }, `打出 ${c.play || 0} · 攻擊 ${c.attack || 0} · 反擊 ${c.counter || 0} · 阻擋 ${c.block || 0}`));
+    }
+    if (m.truncated) {
+      metaBox.appendChild(el("span", { class: "chip warn" }, "僅顯示前段動作"));
+    }
+
+    const turns = tl.turns || [];
+    if (!turns.length) {
+      container.appendChild(el("p", { class: "muted" }, "無動作紀錄。"));
+      return;
+    }
+    turns.forEach((t) => {
+      const blk = el("div", { class: "turn-block" });
+      blk.appendChild(el("div", { class: "turn-header" }, `回合 ${t.turn}`));
+      (t.actions || []).forEach((a) => {
+        const row = el("div", { class: a.is_cand ? "action-row is-cand" : "action-row" });
+        const seatTxt = `${(a.player || "?").toUpperCase()}${a.is_cand ? "*" : ""}`;
+        const badgeLbl = ACTION_LABELS[a.kind] || a.kind || "行動";
+        row.append(
+          el("span", { class: "mono muted" }, seatTxt),
+          el("span", { class: `act-badge ${a.kind || "other"}` }, badgeLbl),
+          el("span", {}, a.text || ""),
+        );
+        blk.appendChild(row);
+      });
+      container.appendChild(blk);
+    });
+  }
+
+  async function loadReplayTimeline(runName, scope, filename, leader, targetContainer, targetMeta) {
+    if (!runName || !filename) return;
+    clear(targetContainer);
+    targetContainer.classList.remove("hidden");
+    targetContainer.appendChild(el("p", { class: "muted" }, "載入戰報中…"));
+    try {
+      const qs = new URLSearchParams({ scope, file: filename });
+      if (leader) qs.set("leader", leader);
+      const tl = await apiJson(`/api/runs/${encodeURIComponent(runName)}/replay-timeline?${qs.toString()}`);
+      renderReplayTimeline(targetContainer, targetMeta, tl);
+    } catch (err) {
+      clear(targetContainer);
+      targetContainer.appendChild(el("p", { class: "muted" }, `載入戰報失敗：${err.message}`));
+    }
+  }
+
+  function renderLiveReplays(st) {
+    const live = st.live || {};
+    const replays = Array.isArray(live.live_replays) ? live.live_replays : [];
+    const runName = live.run_name || st.run_name || "";
+    const activeLeader = live.active_leader || "";
+    state.liveRunName = runName;
+    state.liveActiveLeader = activeLeader;
+    const sel = $("select-live-replay");
+    const reloadBtn = $("btn-load-live-replay");
+    const dlBtn = $("btn-download-live-replay");
+
+    const key = `${runName}|${activeLeader}|${replays.map((r) => r.filename).join(",")}`;
+    if (key !== state.liveReplayKey) {
+      state.liveReplayKey = key;
+      const prev = state.selectedLiveReplay;
+      clear(sel);
+      if (!replays.length) {
+        sel.appendChild(el("option", { value: "" }, "尚無中途抽樣回放"));
+        sel.disabled = true;
+        reloadBtn.disabled = true;
+        dlBtn.disabled = true;
+        state.selectedLiveReplay = "";
+        return;
+      }
+      sel.disabled = false;
+      reloadBtn.disabled = false;
+      dlBtn.disabled = false;
+      replays.forEach((r) => {
+        const resTxt = r.won ? "勝" : "敗";
+        sel.appendChild(
+          el("option", { value: r.filename }, `${r.label || r.stage} · vs ${r.opponent_name} (${(r.cand_seat || "p1").toUpperCase()} ${resTxt}, ${r.turns}T)`)
+        );
+      });
+      const newest = replays[0].filename;
+      const chosen = prev && replays.some((r) => r.filename === prev) ? prev : newest;
+      sel.value = chosen;
+      state.selectedLiveReplay = chosen;
+      if (runName && newest !== state.lastAutoReplay && chosen === newest) {
+        state.lastAutoReplay = newest;
+        loadReplayTimeline(runName, "live", newest, activeLeader, $("live-replay-timeline"), $("live-replay-meta"));
+      }
+    }
+  }
+
   async function pollRunStatus() {
     try {
       const st = await apiJson("/api/runs/status");
@@ -669,9 +903,14 @@
       const strip = $("stage-strip");
       clear(strip);
       (st.stages || []).forEach((sg) => {
-        strip.appendChild(el("div", { class: `stage-pill ${sg.done ? "done" : ""}` }, `${sg.done ? "✓ " : "○ "}${sg.label}`));
+        const cls = sg.done ? "stage-pill done" : (sg.active ? "stage-pill active" : "stage-pill");
+        const prefix = sg.done ? "✓ " : (sg.active ? "▶ " : "○ ");
+        strip.appendChild(el("div", { class: cls }, `${prefix}${sg.label}`));
       });
 
+      renderLiveProgress(st.live);
+      renderLiveLeadingDeck(st.live);
+      renderLiveReplays(st);
       renderEvolutionSvg($("live-evo-svg"), st.history || []);
       const logBox = $("monitor-log-box");
       logBox.textContent = (st.logs && st.logs.length) ? st.logs.join("\n") : "尚無日誌輸出...";
@@ -779,14 +1018,33 @@
         meta.appendChild(el("span", { style: "margin-left:8px;font-weight:600" }, `${r.opponent_name} (${(r.cand_seat || "").toUpperCase()}, ${r.turns}T)`));
         item.appendChild(meta);
         if (payload.run_name) {
-          item.appendChild(el("a", {
-            class: "btn-xs",
-            href: `/api/runs/${encodeURIComponent(payload.run_name)}/replays/${encodeURIComponent(r.filename)}`,
-            download: r.filename,
-          }, "下載 .jsonl"));
+          const btns = el("div", { class: "toolbar-buttons", style: "margin-top:0" });
+          const viewBtn = el("button", { type: "button", class: "btn-xs" }, "查看戰報");
+          viewBtn.addEventListener("click", () => {
+            loadReplayTimeline(
+              payload.run_name,
+              "final",
+              r.filename,
+              "",
+              $("results-replay-viewer"),
+              $("res-replay-meta"),
+            );
+          });
+          btns.append(
+            viewBtn,
+            el("a", {
+              class: "btn-xs",
+              href: `/api/runs/${encodeURIComponent(payload.run_name)}/replays/${encodeURIComponent(r.filename)}`,
+              download: r.filename,
+            }, "下載 .jsonl"),
+          );
+          item.appendChild(btns);
         }
         repList.appendChild(item);
       });
+      clear($("res-replay-meta"));
+      clear($("results-replay-viewer"));
+      $("results-replay-viewer").classList.add("hidden");
     }
   }
 
@@ -1067,6 +1325,44 @@
     // Monitor events
     $("btn-refresh-status").addEventListener("click", pollRunStatus);
     $("btn-stop-run").addEventListener("click", stopRun);
+    $("btn-copy-live-deck").addEventListener("click", () => {
+      if (state.liveDeckSimText) copyText(state.liveDeckSimText, "已複製當前領先 50 張牌表");
+    });
+    $("select-live-replay").addEventListener("change", (e) => {
+      state.selectedLiveReplay = e.target.value;
+      if (state.liveRunName && state.selectedLiveReplay) {
+        loadReplayTimeline(
+          state.liveRunName,
+          "live",
+          state.selectedLiveReplay,
+          state.liveActiveLeader,
+          $("live-replay-timeline"),
+          $("live-replay-meta"),
+        );
+      }
+    });
+    $("btn-load-live-replay").addEventListener("click", () => {
+      if (state.liveRunName && state.selectedLiveReplay) {
+        loadReplayTimeline(
+          state.liveRunName,
+          "live",
+          state.selectedLiveReplay,
+          state.liveActiveLeader,
+          $("live-replay-timeline"),
+          $("live-replay-meta"),
+        );
+      }
+    });
+    $("btn-download-live-replay").addEventListener("click", () => {
+      if (!state.liveRunName || !state.selectedLiveReplay) return;
+      const qs = state.liveActiveLeader ? `?leader=${encodeURIComponent(state.liveActiveLeader)}` : "";
+      const a = document.createElement("a");
+      a.href = `/api/runs/${encodeURIComponent(state.liveRunName)}/live-replays/${encodeURIComponent(state.selectedLiveReplay)}${qs}`;
+      a.download = state.selectedLiveReplay;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    });
 
     // Results events
     $("btn-refresh-runs").addEventListener("click", refreshRunsList);

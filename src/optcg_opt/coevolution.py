@@ -18,6 +18,7 @@ from .config import RunConfig, build_effective_meta
 from .env import NativeRustEnv
 from .evaluator import PairedEvaluator
 from .legality import CardCatalog, Deck, DeckValidator
+from .live_progress import LiveProgressTracker
 from .model import load_compact_pack, resolve_device
 from .ppo_lora import train_ppo_lora_pilot
 from .reporting import generate_all_reports
@@ -27,6 +28,22 @@ from .search import (
     run_ga_search,
     screen_full_pool,
 )
+
+
+def _estimate_ga_games(
+    pop_size: int,
+    elites: int,
+    halving_seeds: list[int],
+    gens_left: int,
+) -> int:
+    stages = [max(1, int(s)) for s in halving_seeds] or [4]
+    per_gen = 0
+    surv = max(1, int(pop_size))
+    for s_idx, n_seeds in enumerate(stages):
+        per_gen += surv * n_seeds * 2
+        if s_idx < len(stages) - 1:
+            surv = max(elites, (surv + 1) // 2)
+    return max(0, int(gens_left)) * per_gen
 
 
 def _load_json_if_exists(path: Path) -> dict[str, Any] | None:
@@ -71,9 +88,16 @@ def _eval_summary_dict(res: Any) -> dict[str, Any]:
 class CoEvolutionOrchestrator:
     """Runs the full crash-resilient co-evolution pipeline with atomic Drive checkpoints."""
 
-    def __init__(self, cfg: RunConfig, *, max_screen_cards: int | None = None) -> None:
+    def __init__(
+        self,
+        cfg: RunConfig,
+        *,
+        max_screen_cards: int | None = None,
+        record_live_replays: bool = True,
+    ) -> None:
         self.cfg = cfg
         self.max_screen_cards = max_screen_cards
+        self.record_live_replays = bool(record_live_replays)
         self.work_dir = Path(cfg.work_dir)
         self.ckpt_dir = self.work_dir / "checkpoints"
         self.reports_dir = self.work_dir / "reports"
@@ -139,6 +163,13 @@ class CoEvolutionOrchestrator:
                 device=self.device,
                 batch_size=self.cfg.batch_size,
             )
+            tracker = LiveProgressTracker(
+                self.ckpt_dir,
+                self.cfg.leader,
+                self.catalog,
+                human_deck=self.human_deck,
+            )
+            evaluator.on_games_delta = tracker.on_games_delta
 
             def _load_pilot(adapter_path: Path | None):
                 if adapter_path is not None and adapter_path.is_file():
@@ -150,306 +181,574 @@ class CoEvolutionOrchestrator:
                     )
                 return evaluator.base_model, evaluator.base_meta
 
-            # --- Stage 1A: Full-pool single-card screening ---
-            active_adapter = self._current_pilot_adapter(state.get("promoted_adapter_path"))
-            pilot_model, pilot_meta = _load_pilot(active_adapter)
-            screen_ckpt = self.ckpt_dir / "stage1_screening.json"
-            screen_data = _load_json_if_exists(screen_ckpt)
-            if screen_data is None:
-                print(
-                    f"[stage1-screen] Screening legal pool for {self.cfg.leader} "
-                    f"(format={self.cfg.format_name}, mode={self.cfg.search_mode}, "
-                    f"seeds={preset.screen_seeds}, device={self.device})...",
-                    flush=True,
-                )
-                screen_fn = (
-                    bandit_screen_full_pool
-                    if self.cfg.search_mode == "hybrid_bandit"
-                    else screen_full_pool
-                )
-                scores, ranked, anchor = screen_fn(
-                    self.cfg.leader,
-                    evaluator,
-                    self.validator,
-                    screen_seeds=preset.screen_seeds,
-                    seed_prefix=f"s1-screen-{self.cfg.seed}",
-                    rng_seed=self.cfg.seed,
-                    candidate_model=pilot_model,
-                    candidate_meta=pilot_meta,
-                    max_cards=self.max_screen_cards,
-                )
-                screen_data = {
-                    "scores": scores,
-                    "ranked": ranked,
-                    "anchor": {"leader": anchor.leader, "cards": dict(anchor.cards)},
-                }
-                atomic_write_json(screen_ckpt, screen_data)
-            card_scores: dict[str, float] = screen_data["scores"]
-            ranked_pool: list[str] = screen_data["ranked"]
+            def _capture_live_replay(
+                tag: str,
+                label: str,
+                deck: Deck,
+                model: Any,
+                meta: Any,
+                opp_idx: int = 0,
+            ) -> None:
+                if not self.record_live_replays or not self.effective_meta:
+                    return
+                candidates = [o for o in self.effective_meta if not o.is_mirror]
+                if not candidates:
+                    candidates = list(self.effective_meta)
+                candidates.sort(key=lambda o: (-o.weight, o.id))
+                opp = candidates[opp_idx % len(candidates)]
+                prev_cb = evaluator.on_games_delta
+                evaluator.on_games_delta = None
+                try:
+                    rep_res = evaluator.evaluate(
+                        deck,
+                        1,
+                        f"live-{tag}-{self.cfg.seed}",
+                        candidate_model=model,
+                        candidate_meta=meta,
+                        opponents=[opp],
+                        record_traces_count=1,
+                    )
+                    if rep_res.traces:
+                        tracker.record_live_replay(rep_res.traces[0], stage=tag, label=label)
+                finally:
+                    evaluator.on_games_delta = prev_cb
 
-            # --- Stage 1B: Initial Full-Open GA search ---
-            s1_ga_ckpt = self.ckpt_dir / "stage1_ga.json"
-            s1_ga_state = _load_json_if_exists(s1_ga_ckpt)
-            if s1_ga_state is None or s1_ga_state.get("completed_generations", 0) < preset.generations_stage1:
-                print(
-                    f"[stage1-ga] Running GA search ({preset.generations_stage1} gens, "
-                    f"pop={preset.population_size}, mode={self.cfg.search_mode}, "
-                    f"objective={self.cfg.objective})...",
-                    flush=True,
-                )
-                s1_ga_state = run_ga_search(
-                    stage_name="stage1_ga",
-                    leader_id=self.cfg.leader,
-                    evaluator=evaluator,
-                    validator=self.validator,
-                    card_scores=card_scores,
-                    population_size=preset.population_size,
-                    elites=preset.elites,
-                    generations=preset.generations_stage1,
-                    halving_seeds=preset.halving_seeds,
-                    seed_prefix=f"s1-ga-{self.cfg.seed}",
-                    rng_seed=self.cfg.seed + 101,
-                    candidate_model=pilot_model,
-                    candidate_meta=pilot_meta,
-                    resume_state=s1_ga_state,
-                    on_checkpoint=lambda st: atomic_write_json(s1_ga_ckpt, st),
-                    search_mode=self.cfg.search_mode,
-                    objective=self.cfg.objective,
-                    minimax_alpha=self.cfg.minimax_alpha,
-                )
-                atomic_write_json(s1_ga_ckpt, s1_ga_state)
+            try:
+                # --- Stage 1A: Full-pool single-card screening ---
+                active_adapter = self._current_pilot_adapter(state.get("promoted_adapter_path"))
+                pilot_model, pilot_meta = _load_pilot(active_adapter)
+                screen_ckpt = self.ckpt_dir / "stage1_screening.json"
+                screen_data = _load_json_if_exists(screen_ckpt)
+                if screen_data is None:
+                    n_pool = len(self.validator.legal_pool(self.cfg.leader))
+                    if self.max_screen_cards is not None:
+                        n_pool = min(n_pool, self.max_screen_cards)
+                    est_screen_games = (1 + n_pool) * max(1, preset.screen_seeds) * 2
+                    tracker.start_stage(
+                        "stage1_screening",
+                        "Stage 1 快篩",
+                        stage_games_total=est_screen_games,
+                        detail=f"準備掃描 {n_pool} 張合法卡牌（{self.cfg.search_mode}）",
+                    )
 
-            current_elites = [
-                Deck(leader=d["leader"], cards=d["cards"]) for d in s1_ga_state["elites"]
-            ]
-            current_best = Deck(
-                leader=s1_ga_state["best_deck"]["leader"],
-                cards=s1_ga_state["best_deck"]["cards"],
-            )
-            full_history = list(s1_ga_state["history"])
+                    def _on_screen_progress(info: dict[str, Any]) -> None:
+                        top_cid = info.get("top_card")
+                        top_txt = (
+                            f" · 暫居最佳 {top_cid} ({info.get('top_delta', 0.0):+.3f})"
+                            if top_cid
+                            else ""
+                        )
+                        tracker.set_stage_total(
+                            info.get("planned_games_total"),
+                            detail=(
+                                f"輪次 {info['round']}/{info['rounds']} · "
+                                f"卡牌 {info['cards_done']}/{info['cards_total']}{top_txt}"
+                            ),
+                            force=True,
+                        )
 
-            # --- Co-evolution cycles: Stage 2 (PPO+LoRA) -> Stage 3 (Refined GA) ---
-            for cycle in range(preset.coevolution_cycles):
-                ppo_ckpt = self.ckpt_dir / f"stage2_ppo_c{cycle}.json"
-                ppo_data = _load_json_if_exists(ppo_ckpt)
-                if ppo_data is None:
-                    top_decks = current_elites[: max(1, preset.ppo.top_decks_k)]
                     print(
-                        f"[stage2-ppo] Cycle {cycle + 1}/{preset.coevolution_cycles}: "
-                        f"training LoRA pilot over {len(top_decks)} top decks...",
+                        f"[stage1-screen] Screening legal pool for {self.cfg.leader} "
+                        f"(format={self.cfg.format_name}, mode={self.cfg.search_mode}, "
+                        f"seeds={preset.screen_seeds}, device={self.device})...",
                         flush=True,
                     )
-                    if hasattr(evaluator, "offload_specialists_to_cpu"):
-                        evaluator.offload_specialists_to_cpu()
-                    ppo_data = train_ppo_lora_pilot(
-                        env=env,
-                        evaluator=evaluator,
-                        leader_id=self.cfg.leader,
-                        candidate_decks=top_decks,
-                        init_adapter_path=active_adapter,
-                        out_dir=self.ckpt_dir / f"ppo_c{cycle}",
-                        cfg=preset.ppo,
-                        seed_prefix=f"s2-ppo-c{cycle}-{self.cfg.seed}",
-                        rng_seed=self.cfg.seed + 200 + cycle * 17,
+                    screen_fn = (
+                        bandit_screen_full_pool
+                        if self.cfg.search_mode == "hybrid_bandit"
+                        else screen_full_pool
                     )
-                    if hasattr(evaluator, "offload_specialists_to_cpu"):
-                        evaluator.offload_specialists_to_cpu()
-                    atomic_write_json(ppo_ckpt, ppo_data)
-                if ppo_data.get("promoted") and ppo_data.get("promoted_adapter_path"):
-                    state["promoted_adapter_path"] = ppo_data["promoted_adapter_path"]
-                    active_adapter = self._current_pilot_adapter(state["promoted_adapter_path"])
-                    pilot_model, pilot_meta = _load_pilot(active_adapter)
-                if len(state["ppo_cycles"]) <= cycle:
-                    state["ppo_cycles"].append(ppo_data)
-                    atomic_write_json(state_path, state)
+                    scores, ranked, anchor = screen_fn(
+                        self.cfg.leader,
+                        evaluator,
+                        self.validator,
+                        screen_seeds=preset.screen_seeds,
+                        seed_prefix=f"s1-screen-{self.cfg.seed}",
+                        rng_seed=self.cfg.seed,
+                        candidate_model=pilot_model,
+                        candidate_meta=pilot_meta,
+                        max_cards=self.max_screen_cards,
+                        on_progress=_on_screen_progress,
+                    )
+                    screen_data = {
+                        "scores": scores,
+                        "ranked": ranked,
+                        "anchor": {"leader": anchor.leader, "cards": dict(anchor.cards)},
+                    }
+                    atomic_write_json(screen_ckpt, screen_data)
+                card_scores: dict[str, float] = screen_data["scores"]
+                ranked_pool: list[str] = screen_data["ranked"]
 
-                s3_ckpt = self.ckpt_dir / f"stage3_ga_c{cycle}.json"
-                s3_state = _load_json_if_exists(s3_ckpt)
-                if s3_state is None or s3_state.get("completed_generations", 0) < preset.generations_stage3:
+                # --- Stage 1B: Initial Full-Open GA search ---
+                s1_ga_ckpt = self.ckpt_dir / "stage1_ga.json"
+                s1_ga_state = _load_json_if_exists(s1_ga_ckpt)
+                s1_done = int((s1_ga_state or {}).get("completed_generations", 0))
+                if s1_ga_state is None or s1_done < preset.generations_stage1:
+                    s1_total_games = _estimate_ga_games(
+                        preset.population_size,
+                        preset.elites,
+                        preset.halving_seeds,
+                        max(0, preset.generations_stage1 - s1_done),
+                    )
+                    tracker.start_stage(
+                        "stage1_ga",
+                        "Stage 1 演化",
+                        stage_games_total=s1_total_games,
+                        detail=f"準備執行 {preset.generations_stage1} 世代演化（pop={preset.population_size}）",
+                    )
+
+                    def _on_s1_halving(
+                        gen: int, s_idx: int, total_stages: int, num_surv: int, n_seeds: int
+                    ) -> None:
+                        tracker.set_stage_total(
+                            None,
+                            detail=(
+                                f"世代 {gen + 1}/{preset.generations_stage1} · "
+                                f"淘汰輪 {s_idx + 1}/{total_stages}（{num_surv} 副 × {n_seeds * 2} 場）"
+                            ),
+                            force=True,
+                        )
+
+                    def _on_s1_gen(
+                        gen: int,
+                        gen_best_deck: Deck,
+                        gen_best_res: Any,
+                        gen_best_score: float,
+                        overall_best_deck: Deck,
+                        overall_best_res: Any,
+                    ) -> None:
+                        target_deck = overall_best_deck if overall_best_res is not None else gen_best_deck
+                        target_res = overall_best_res if overall_best_res is not None else gen_best_res
+                        tracker.update_leading_deck(
+                            target_deck,
+                            target_res,
+                            stage="stage1_ga",
+                            gen=gen + 1,
+                            score=gen_best_score if overall_best_res is None else None,
+                        )
+                        mid_gen = preset.generations_stage1 // 2
+                        if (gen + 1 == preset.generations_stage1) or (
+                            preset.generations_stage1 >= 4 and (gen + 1) == mid_gen
+                        ):
+                            _capture_live_replay(
+                                f"s1_g{gen + 1}",
+                                f"Stage 1 世代 {gen + 1}",
+                                target_deck,
+                                pilot_model,
+                                pilot_meta,
+                                opp_idx=gen,
+                            )
+
                     print(
-                        f"[stage3-ga] Cycle {cycle + 1}/{preset.coevolution_cycles}: "
-                        f"refined GA ({preset.generations_stage3} gens, mode={self.cfg.search_mode}, "
+                        f"[stage1-ga] Running GA search ({preset.generations_stage1} gens, "
+                        f"pop={preset.population_size}, mode={self.cfg.search_mode}, "
                         f"objective={self.cfg.objective})...",
                         flush=True,
                     )
-                    s3_state = run_ga_search(
-                        stage_name=f"stage3_ga_c{cycle}",
+                    s1_ga_state = run_ga_search(
+                        stage_name="stage1_ga",
                         leader_id=self.cfg.leader,
                         evaluator=evaluator,
                         validator=self.validator,
                         card_scores=card_scores,
                         population_size=preset.population_size,
                         elites=preset.elites,
-                        generations=preset.generations_stage3,
+                        generations=preset.generations_stage1,
                         halving_seeds=preset.halving_seeds,
-                        seed_prefix=f"s3-ga-c{cycle}-{self.cfg.seed}",
-                        rng_seed=self.cfg.seed + 300 + cycle * 23,
-                        initial_decks=current_elites,
+                        seed_prefix=f"s1-ga-{self.cfg.seed}",
+                        rng_seed=self.cfg.seed + 101,
                         candidate_model=pilot_model,
                         candidate_meta=pilot_meta,
-                        resume_state=s3_state,
-                        on_checkpoint=lambda st, p=s3_ckpt: atomic_write_json(p, st),
+                        resume_state=s1_ga_state,
+                        on_checkpoint=lambda st: atomic_write_json(s1_ga_ckpt, st),
                         search_mode=self.cfg.search_mode,
                         objective=self.cfg.objective,
                         minimax_alpha=self.cfg.minimax_alpha,
+                        on_halving_round=_on_s1_halving,
+                        on_gen_complete=_on_s1_gen,
                     )
-                    atomic_write_json(s3_ckpt, s3_state)
+                    atomic_write_json(s1_ga_ckpt, s1_ga_state)
+
                 current_elites = [
-                    Deck(leader=d["leader"], cards=d["cards"]) for d in s3_state["elites"]
+                    Deck(leader=d["leader"], cards=d["cards"]) for d in s1_ga_state["elites"]
                 ]
                 current_best = Deck(
-                    leader=s3_state["best_deck"]["leader"],
-                    cards=s3_state["best_deck"]["cards"],
+                    leader=s1_ga_state["best_deck"]["leader"],
+                    cards=s1_ga_state["best_deck"]["cards"],
                 )
-                full_history.extend(s3_state["history"])
+                full_history = list(s1_ga_state["history"])
 
-            # --- Phase 3: Greedy coordinate copy polish (paired statistical gate) ---
-            polish_ckpt = self.ckpt_dir / "polish.json"
-            polish_data = _load_json_if_exists(polish_ckpt)
-            if polish_data is None:
-                print(
-                    f"[polish] Running greedy coordinate polish (max_steps={preset.polish_max_steps}, "
-                    f"seeds={preset.polish_seeds}, objective={self.cfg.objective})...",
-                    flush=True,
-                )
-                polished_deck, polish_log = run_coordinate_polish(
-                    start_deck=current_best,
-                    evaluator=evaluator,
-                    validator=self.validator,
-                    ranked_pool=ranked_pool,
-                    max_steps=preset.polish_max_steps,
-                    polish_seeds=preset.polish_seeds,
-                    seed_prefix=f"polish-{self.cfg.seed}",
-                    candidate_model=pilot_model,
-                    candidate_meta=pilot_meta,
-                    rng_seed=self.cfg.seed + 505,
-                    search_mode=self.cfg.search_mode,
-                    objective=self.cfg.objective,
-                    minimax_alpha=self.cfg.minimax_alpha,
-                )
-                polish_data = {
-                    "champion": {"leader": polished_deck.leader, "cards": dict(polished_deck.cards)},
-                    "log": polish_log,
-                }
-                atomic_write_json(polish_ckpt, polish_data)
-            champion = Deck(
-                leader=polish_data["champion"]["leader"],
-                cards=polish_data["champion"]["cards"],
-            )
+                # --- Co-evolution cycles: Stage 2 (PPO+LoRA) -> Stage 3 (Refined GA) ---
+                for cycle in range(preset.coevolution_cycles):
+                    ppo_ckpt = self.ckpt_dir / f"stage2_ppo_c{cycle}.json"
+                    ppo_data = _load_json_if_exists(ppo_ckpt)
+                    if ppo_data is None:
+                        top_decks = current_elites[: max(1, preset.ppo.top_decks_k)]
+                        tracker.start_stage(
+                            "stage2_ppo",
+                            f"Stage 2 PPO LoRA (輪次 {cycle + 1}/{preset.coevolution_cycles})",
+                            stage_games_total=None,
+                            detail=f"訓練 {len(top_decks)} 副頂尖牌表的駕駛員 LoRA...",
+                        )
 
-            # --- Held-out validation on completely fresh unseen seeds ---
-            val_ckpt = self.ckpt_dir / "heldout_validation.json"
-            val_data = _load_json_if_exists(val_ckpt)
-            if val_data is None:
-                print(
-                    f"[heldout] Validating champion on {preset.heldout_seeds} unseen paired seeds...",
-                    flush=True,
-                )
-                champ_res = evaluator.evaluate(
-                    champion,
-                    preset.heldout_seeds,
-                    f"heldout-final-{self.cfg.seed}",
-                    candidate_model=pilot_model,
-                    candidate_meta=pilot_meta,
-                    record_traces_count=preset.trace_count,
-                    track_cards=True,
-                )
-                # Save replay traces immediately
-                replays_dir = self.reports_dir / "replays"
-                replays_dir.mkdir(parents=True, exist_ok=True)
-                replay_files: list[dict[str, Any]] = []
-                for tr in champ_res.traces:
-                    rp = replays_dir / tr.filename
-                    rp.write_text(tr.jsonl_text, encoding="utf-8")
-                    replay_files.append(
-                        {
-                            "filename": tr.filename,
-                            "opponent_id": tr.opponent_id,
-                            "opponent_name": tr.opponent_name,
-                            "cand_seat": tr.cand_seat,
-                            "won": tr.won,
-                            "turns": tr.turns,
-                        }
+                        def _on_ppo_iter(
+                            done_it: int, total_it: int, entry: dict[str, Any]
+                        ) -> None:
+                            g_cnt = int(entry.get("games_finished", 0)) + int(
+                                entry.get("games_truncated", 0)
+                            )
+                            tracker.add_total_games(
+                                g_cnt,
+                                detail=(
+                                    f"iter {done_it}/{total_it} · "
+                                    f"rollout WR {entry.get('rollout_wr', 0.0) * 100:.1f}% · "
+                                    f"kl={entry.get('approx_kl', 0.0):.4f}"
+                                ),
+                                force=True,
+                            )
+
+                        print(
+                            f"[stage2-ppo] Cycle {cycle + 1}/{preset.coevolution_cycles}: "
+                            f"training LoRA pilot over {len(top_decks)} top decks...",
+                            flush=True,
+                        )
+                        if hasattr(evaluator, "offload_specialists_to_cpu"):
+                            evaluator.offload_specialists_to_cpu()
+                        ppo_data = train_ppo_lora_pilot(
+                            env=env,
+                            evaluator=evaluator,
+                            leader_id=self.cfg.leader,
+                            candidate_decks=top_decks,
+                            init_adapter_path=active_adapter,
+                            out_dir=self.ckpt_dir / f"ppo_c{cycle}",
+                            cfg=preset.ppo,
+                            seed_prefix=f"s2-ppo-c{cycle}-{self.cfg.seed}",
+                            rng_seed=self.cfg.seed + 200 + cycle * 17,
+                            on_iter=_on_ppo_iter,
+                        )
+                        if hasattr(evaluator, "offload_specialists_to_cpu"):
+                            evaluator.offload_specialists_to_cpu()
+                        atomic_write_json(ppo_ckpt, ppo_data)
+                    if ppo_data.get("promoted") and ppo_data.get("promoted_adapter_path"):
+                        state["promoted_adapter_path"] = ppo_data["promoted_adapter_path"]
+                        active_adapter = self._current_pilot_adapter(state["promoted_adapter_path"])
+                        pilot_model, pilot_meta = _load_pilot(active_adapter)
+                    if len(state["ppo_cycles"]) <= cycle:
+                        state["ppo_cycles"].append(ppo_data)
+                        atomic_write_json(state_path, state)
+
+                    s3_ckpt = self.ckpt_dir / f"stage3_ga_c{cycle}.json"
+                    s3_state = _load_json_if_exists(s3_ckpt)
+                    s3_done = int((s3_state or {}).get("completed_generations", 0))
+                    if s3_state is None or s3_done < preset.generations_stage3:
+                        s3_total_games = _estimate_ga_games(
+                            preset.population_size,
+                            preset.elites,
+                            preset.halving_seeds,
+                            max(0, preset.generations_stage3 - s3_done),
+                        )
+                        tracker.start_stage(
+                            "stage3_ga",
+                            f"Stage 3 精搜演化 (輪次 {cycle + 1}/{preset.coevolution_cycles})",
+                            stage_games_total=s3_total_games,
+                            detail=f"準備執行 {preset.generations_stage3} 世代精搜...",
+                        )
+
+                        def _on_s3_halving(
+                            gen: int,
+                            s_idx: int,
+                            total_stages: int,
+                            num_surv: int,
+                            n_seeds: int,
+                            _c: int = cycle,
+                        ) -> None:
+                            tracker.set_stage_total(
+                                None,
+                                detail=(
+                                    f"C{_c + 1} 世代 {gen + 1}/{preset.generations_stage3} · "
+                                    f"淘汰輪 {s_idx + 1}/{total_stages}（{num_surv} 副 × {n_seeds * 2} 場）"
+                                ),
+                                force=True,
+                            )
+
+                        def _on_s3_gen(
+                            gen: int,
+                            gen_best_deck: Deck,
+                            gen_best_res: Any,
+                            gen_best_score: float,
+                            overall_best_deck: Deck,
+                            overall_best_res: Any,
+                            _c: int = cycle,
+                            _pm: Any = pilot_model,
+                            _pmeta: Any = pilot_meta,
+                        ) -> None:
+                            target_deck = overall_best_deck if overall_best_res is not None else gen_best_deck
+                            target_res = overall_best_res if overall_best_res is not None else gen_best_res
+                            tracker.update_leading_deck(
+                                target_deck,
+                                target_res,
+                                stage=f"stage3_ga_c{_c}",
+                                gen=gen + 1,
+                                score=gen_best_score if overall_best_res is None else None,
+                            )
+                            if gen + 1 == preset.generations_stage3:
+                                _capture_live_replay(
+                                    f"s3_c{_c + 1}_g{gen + 1}",
+                                    f"Stage 3 C{_c + 1} 世代 {gen + 1}",
+                                    target_deck,
+                                    _pm,
+                                    _pmeta,
+                                    opp_idx=_c + 1,
+                                )
+
+                        print(
+                            f"[stage3-ga] Cycle {cycle + 1}/{preset.coevolution_cycles}: "
+                            f"refined GA ({preset.generations_stage3} gens, mode={self.cfg.search_mode}, "
+                            f"objective={self.cfg.objective})...",
+                            flush=True,
+                        )
+                        s3_state = run_ga_search(
+                            stage_name=f"stage3_ga_c{cycle}",
+                            leader_id=self.cfg.leader,
+                            evaluator=evaluator,
+                            validator=self.validator,
+                            card_scores=card_scores,
+                            population_size=preset.population_size,
+                            elites=preset.elites,
+                            generations=preset.generations_stage3,
+                            halving_seeds=preset.halving_seeds,
+                            seed_prefix=f"s3-ga-c{cycle}-{self.cfg.seed}",
+                            rng_seed=self.cfg.seed + 300 + cycle * 23,
+                            initial_decks=current_elites,
+                            candidate_model=pilot_model,
+                            candidate_meta=pilot_meta,
+                            resume_state=s3_state,
+                            on_checkpoint=lambda st, p=s3_ckpt: atomic_write_json(p, st),
+                            search_mode=self.cfg.search_mode,
+                            objective=self.cfg.objective,
+                            minimax_alpha=self.cfg.minimax_alpha,
+                            on_halving_round=_on_s3_halving,
+                            on_gen_complete=_on_s3_gen,
+                        )
+                        atomic_write_json(s3_ckpt, s3_state)
+                    current_elites = [
+                        Deck(leader=d["leader"], cards=d["cards"]) for d in s3_state["elites"]
+                    ]
+                    current_best = Deck(
+                        leader=s3_state["best_deck"]["leader"],
+                        cards=s3_state["best_deck"]["cards"],
+                    )
+                    full_history.extend(s3_state["history"])
+
+                # --- Phase 3: Greedy coordinate copy polish (paired statistical gate) ---
+                polish_ckpt = self.ckpt_dir / "polish.json"
+                polish_data = _load_json_if_exists(polish_ckpt)
+                if polish_data is None:
+                    tracker.start_stage(
+                        "polish",
+                        "貪婪微調 (>2 SE)",
+                        stage_games_total=preset.polish_max_steps * 25 * 2 * preset.polish_seeds,
+                        detail=f"逐張微調最多 {preset.polish_max_steps} 步（paired z ≥ 2）",
                     )
 
-                human_summary = None
-                vs_human_diff = None
-                if self.human_deck is not None:
-                    human_res = evaluator.evaluate(
-                        self.human_deck,
+                    def _on_polish_step(
+                        step: int,
+                        deck_now: Deck,
+                        res_now: Any,
+                        entry: dict[str, Any],
+                    ) -> None:
+                        status_txt = "採納" if entry.get("accepted") else "維持"
+                        tracker.set_stage_total(
+                            None,
+                            detail=(
+                                f"步驟 {step + 1}/{preset.polish_max_steps} · "
+                                f"-{entry['drop']} +{entry['add']} ({status_txt}, Δ={entry['delta_wr']:+.3f})"
+                            ),
+                            force=True,
+                        )
+                        tracker.update_leading_deck(
+                            deck_now,
+                            res_now,
+                            stage="polish",
+                            gen=step + 1,
+                        )
+
+                    print(
+                        f"[polish] Running greedy coordinate polish (max_steps={preset.polish_max_steps}, "
+                        f"seeds={preset.polish_seeds}, objective={self.cfg.objective})...",
+                        flush=True,
+                    )
+                    polished_deck, polish_log = run_coordinate_polish(
+                        start_deck=current_best,
+                        evaluator=evaluator,
+                        validator=self.validator,
+                        ranked_pool=ranked_pool,
+                        max_steps=preset.polish_max_steps,
+                        polish_seeds=preset.polish_seeds,
+                        seed_prefix=f"polish-{self.cfg.seed}",
+                        candidate_model=pilot_model,
+                        candidate_meta=pilot_meta,
+                        rng_seed=self.cfg.seed + 505,
+                        search_mode=self.cfg.search_mode,
+                        objective=self.cfg.objective,
+                        minimax_alpha=self.cfg.minimax_alpha,
+                        on_step_complete=_on_polish_step,
+                    )
+                    if preset.polish_max_steps > 0:
+                        _capture_live_replay(
+                            "polish_final",
+                            "貪婪微調後",
+                            polished_deck,
+                            pilot_model,
+                            pilot_meta,
+                            opp_idx=0,
+                        )
+                    polish_data = {
+                        "champion": {"leader": polished_deck.leader, "cards": dict(polished_deck.cards)},
+                        "log": polish_log,
+                    }
+                    atomic_write_json(polish_ckpt, polish_data)
+                champion = Deck(
+                    leader=polish_data["champion"]["leader"],
+                    cards=polish_data["champion"]["cards"],
+                )
+
+                # --- Held-out validation on completely fresh unseen seeds ---
+                val_ckpt = self.ckpt_dir / "heldout_validation.json"
+                val_data = _load_json_if_exists(val_ckpt)
+                if val_data is None:
+                    tracker.start_stage(
+                        "heldout_validation",
+                        "獨立種子驗證",
+                        stage_games_total=(2 if self.human_deck is not None else 1)
+                        * preset.heldout_seeds
+                        * 2,
+                        detail=f"以 {preset.heldout_seeds} 組未見種子評估最終冠軍牌表",
+                    )
+                    print(
+                        f"[heldout] Validating champion on {preset.heldout_seeds} unseen paired seeds...",
+                        flush=True,
+                    )
+                    champ_res = evaluator.evaluate(
+                        champion,
                         preset.heldout_seeds,
                         f"heldout-final-{self.cfg.seed}",
                         candidate_model=pilot_model,
                         candidate_meta=pilot_meta,
-                        track_cards=False,
+                        record_traces_count=preset.trace_count,
+                        track_cards=True,
                     )
-                    human_summary = _eval_summary_dict(human_res)
-                    pd = paired_difference(champ_res.per_game_outcomes, human_res.per_game_outcomes)
-                    vs_human_diff = {
-                        "delta_wr": pd.delta,
-                        "se": pd.se,
-                        "z_score": pd.z_score,
-                        "ci95_low": pd.ci95_low,
-                        "ci95_high": pd.ci95_high,
-                        "n_pairs": pd.n_pairs,
-                        "wins_champion_only": pd.wins_a_only,
-                        "wins_human_only": pd.wins_b_only,
-                    }
+                    tracker.update_leading_deck(
+                        champion,
+                        champ_res,
+                        stage="heldout_validation",
+                    )
+                    # Save replay traces immediately
+                    replays_dir = self.reports_dir / "replays"
+                    replays_dir.mkdir(parents=True, exist_ok=True)
+                    replay_files: list[dict[str, Any]] = []
+                    for tr in champ_res.traces:
+                        rp = replays_dir / tr.filename
+                        rp.write_text(tr.jsonl_text, encoding="utf-8")
+                        replay_files.append(
+                            {
+                                "filename": tr.filename,
+                                "opponent_id": tr.opponent_id,
+                                "opponent_name": tr.opponent_name,
+                                "cand_seat": tr.cand_seat,
+                                "won": tr.won,
+                                "turns": tr.turns,
+                            }
+                        )
 
-                val_data = {
-                    "champion": _eval_summary_dict(champ_res),
-                    "card_stats": {k: v.to_dict() for k, v in champ_res.card_stats.items()},
-                    "card_stats_raw": {
-                        k: {
-                            "total_games": v.total_games,
-                            "opening_games": v.opening_games,
-                            "opening_wins": v.opening_wins,
-                            "drawn_games": v.drawn_games,
-                            "drawn_wins": v.drawn_wins,
-                            "played_games": v.played_games,
-                            "played_wins": v.played_wins,
+                    human_summary = None
+                    vs_human_diff = None
+                    if self.human_deck is not None:
+                        human_res = evaluator.evaluate(
+                            self.human_deck,
+                            preset.heldout_seeds,
+                            f"heldout-final-{self.cfg.seed}",
+                            candidate_model=pilot_model,
+                            candidate_meta=pilot_meta,
+                            track_cards=False,
+                        )
+                        human_summary = _eval_summary_dict(human_res)
+                        pd = paired_difference(champ_res.per_game_outcomes, human_res.per_game_outcomes)
+                        vs_human_diff = {
+                            "delta_wr": pd.delta,
+                            "se": pd.se,
+                            "z_score": pd.z_score,
+                            "ci95_low": pd.ci95_low,
+                            "ci95_high": pd.ci95_high,
+                            "n_pairs": pd.n_pairs,
+                            "wins_champion_only": pd.wins_a_only,
+                            "wins_human_only": pd.wins_b_only,
                         }
-                        for k, v in champ_res.card_stats.items()
-                    },
-                    "human_baseline": human_summary,
-                    "vs_human_paired": vs_human_diff,
-                    "replays": replay_files,
-                }
-                atomic_write_json(val_ckpt, val_data)
 
-            # --- Per-card ablation & attribution ---
-            attr_ckpt = self.ckpt_dir / "attribution.json"
-            attr_data = _load_json_if_exists(attr_ckpt)
-            if attr_data is None:
-                print(
-                    f"[ablation] Running paired per-card ablation ({preset.ablation_seeds} seeds, top {preset.ablation_top_n} cards)...",
-                    flush=True,
-                )
-                analyzer = AblationAnalyzer(evaluator, self.validator)
-                ab_entries = analyzer.analyze(
-                    champion,
-                    ranked_pool,
-                    total_seeds=preset.ablation_seeds,
-                    seed_prefix=f"ablation-{self.cfg.seed}",
-                    top_n=preset.ablation_top_n,
-                    candidate_model=pilot_model,
-                    candidate_meta=pilot_meta,
-                )
-                from .evaluator import CardGameStats
+                    val_data = {
+                        "champion": _eval_summary_dict(champ_res),
+                        "card_stats": {k: v.to_dict() for k, v in champ_res.card_stats.items()},
+                        "card_stats_raw": {
+                            k: {
+                                "total_games": v.total_games,
+                                "opening_games": v.opening_games,
+                                "opening_wins": v.opening_wins,
+                                "drawn_games": v.drawn_games,
+                                "drawn_wins": v.drawn_wins,
+                                "played_games": v.played_games,
+                                "played_wins": v.played_wins,
+                            }
+                            for k, v in champ_res.card_stats.items()
+                        },
+                        "human_baseline": human_summary,
+                        "vs_human_paired": vs_human_diff,
+                        "replays": replay_files,
+                    }
+                    atomic_write_json(val_ckpt, val_data)
 
-                cs_objs = {
-                    cid: CardGameStats(**raw) for cid, raw in val_data["card_stats_raw"].items()
-                }
-                attribution_rows = merge_card_attribution(
-                    champion, self.catalog, cs_objs, ab_entries
-                )
-                h_diff = human_vs_champion_diff(champion, self.human_deck, self.catalog)
-                attr_data = {
-                    "ablation": [e.to_dict() for e in ab_entries],
-                    "attribution_rows": attribution_rows,
-                    "human_diff": h_diff,
-                }
-                atomic_write_json(attr_ckpt, attr_data)
+                # --- Per-card ablation & attribution ---
+                attr_ckpt = self.ckpt_dir / "attribution.json"
+                attr_data = _load_json_if_exists(attr_ckpt)
+                if attr_data is None:
+                    tracker.start_stage(
+                        "attribution",
+                        "單卡歸因與報表",
+                        stage_games_total=(1 + min(preset.ablation_top_n, len(champion.cards)))
+                        * preset.ablation_seeds
+                        * 2,
+                        detail=f"執行前 {preset.ablation_top_n} 張單卡移除消融實驗",
+                    )
+                    print(
+                        f"[ablation] Running paired per-card ablation ({preset.ablation_seeds} seeds, top {preset.ablation_top_n} cards)...",
+                        flush=True,
+                    )
+                    analyzer = AblationAnalyzer(evaluator, self.validator)
+                    ab_entries = analyzer.analyze(
+                        champion,
+                        ranked_pool,
+                        total_seeds=preset.ablation_seeds,
+                        seed_prefix=f"ablation-{self.cfg.seed}",
+                        top_n=preset.ablation_top_n,
+                        candidate_model=pilot_model,
+                        candidate_meta=pilot_meta,
+                    )
+                    from .evaluator import CardGameStats
+
+                    cs_objs = {
+                        cid: CardGameStats(**raw) for cid, raw in val_data["card_stats_raw"].items()
+                    }
+                    attribution_rows = merge_card_attribution(
+                        champion, self.catalog, cs_objs, ab_entries
+                    )
+                    h_diff = human_vs_champion_diff(champion, self.human_deck, self.catalog)
+                    attr_data = {
+                        "ablation": [e.to_dict() for e in ab_entries],
+                        "attribution_rows": attribution_rows,
+                        "human_diff": h_diff,
+                    }
+                    atomic_write_json(attr_ckpt, attr_data)
+            finally:
+                evaluator.on_games_delta = None
 
         # --- Reporting (all deliverables including interactive dashboard.html) ---
         constraints_dict = asdict(self.cfg.constraints.normalized())
@@ -490,4 +789,5 @@ class CoEvolutionOrchestrator:
             "report_paths": report_paths,
         }
         atomic_write_json(self.ckpt_dir / "final_summary.json", summary)
+        tracker.finish()
         return summary

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Callable
+from typing import Any
 
 from .evaluator import EvalResult, PairedEvaluator
 from .legality import CardCatalog, CardInfo, Deck, DeckValidator
@@ -98,6 +100,7 @@ def bandit_screen_full_pool(
     max_cards: int | None = None,
     rounds: int = 3,
     chunk_size: int = 24,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[dict[str, float], list[str], Deck]:
     """Multi-round UCB1 / successive-elimination bandit screening over the legal card pool.
 
@@ -150,6 +153,28 @@ def bandit_screen_full_pool(
     n_pairs: dict[str, int] = {cid: 0 for cid in probe_map}
     all_probe_ids = sorted(probe_map.keys())
     total_pulls = 0
+
+    planned_games_total = 0
+    for r_idx, r_seeds in enumerate(round_budgets):
+        if r_idx == 0 or len(all_probe_ids) <= 2:
+            cnt = len(all_probe_ids)
+        else:
+            cnt = max(1, min(len(all_probe_ids), math.ceil(len(all_probe_ids) * (0.5 ** r_idx))))
+        planned_games_total += (1 + cnt) * r_seeds * 2
+
+    if on_progress is not None:
+        on_progress(
+            {
+                "round": 0,
+                "rounds": eff_rounds,
+                "cards_done": 0,
+                "cards_total": len(all_probe_ids),
+                "round_seeds": round_budgets[0],
+                "top_card": None,
+                "top_delta": 0.0,
+                "planned_games_total": planned_games_total,
+            }
+        )
 
     for r, r_seeds in enumerate(round_budgets):
         if r == 0 or len(all_probe_ids) <= 2:
@@ -220,6 +245,31 @@ def bandit_screen_full_pool(
                     sum_sq[cid] += diff * diff
                     n_pairs[cid] += 1
                     total_pulls += 1
+
+            cards_done = min(len(active_ids), start + len(chunk_ids))
+            probed = [(cid, sum_diff[cid] / n_pairs[cid]) for cid in all_probe_ids if n_pairs[cid] > 0]
+            if probed:
+                best_cid, best_delta = max(probed, key=lambda kv: (kv[1], kv[0]))
+            else:
+                best_cid, best_delta = None, 0.0
+            print(
+                f"[stage1-screen] round {r + 1}/{eff_rounds} · cards {cards_done}/{len(active_ids)}"
+                f" · best={best_cid or '-'} ({best_delta:+.3f})",
+                flush=True,
+            )
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "round": r + 1,
+                        "rounds": eff_rounds,
+                        "cards_done": cards_done,
+                        "cards_total": len(active_ids),
+                        "round_seeds": r_seeds,
+                        "top_card": best_cid,
+                        "top_delta": best_delta,
+                        "planned_games_total": planned_games_total,
+                    }
+                )
 
     for cid in all_probe_ids:
         if n_pairs[cid] > 0:
