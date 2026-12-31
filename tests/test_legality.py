@@ -1,0 +1,162 @@
+"""Tests for CardCatalog, Deck, DeckValidator, and configs/meta_standard.yaml."""
+
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+
+from optcg_opt.config import (
+    DEFAULT_META_PATH,
+    DEFAULT_PRESETS_PATH,
+    ConstraintsConfig,
+    build_effective_meta,
+    load_meta_opponents,
+    load_preset,
+)
+from optcg_opt.legality import CardCatalog, Deck, DeckValidator
+
+ARTIFACTS = Path(__file__).resolve().parents[1] / ".cache" / "artifacts"
+CATALOG_PATH = ARTIFACTS / "legality-catalog.json"
+ASSETS_PATH = ARTIFACTS / "compact-assets.json"
+
+
+def _catalog() -> CardCatalog:
+    return CardCatalog.from_json(CATALOG_PATH)
+
+
+def test_op18_060_community_deck_with_five_sleeptids_is_valid():
+    cat = _catalog()
+    validator = DeckValidator(cat)
+    decks = cat.community_decks("OP18-060")
+    assert len(decks) >= 1
+    found_five_sleeptids = False
+    for d in decks:
+        errs = validator.validate(d)
+        assert errs == [], f"OP18-060 community list invalid: {errs}"
+        if d.cards.get("OP18-093", 0) >= 5:
+            found_five_sleeptids = True
+    assert found_five_sleeptids, "Expected at least one OP18-060 community list with >=5 OP18-093"
+    assert cat.cards["OP18-093"].copy_limit == 50
+
+
+def test_rejects_excess_copies_wrong_color_banned_pair_and_size():
+    cat = _catalog()
+    validator = DeckValidator(cat)
+    base = cat.default_community_deck("OP18-060")
+    assert base is not None
+
+    # 5 copies of normal 4-limit card (OP18-064) fails
+    too_many = base.copy()
+    too_many.cards["OP18-064"] = 5
+    too_many.cards["OP18-093"] -= 1
+    assert any("OP18-064" in e and "at most 4" in e for e in validator.validate(too_many))
+
+    # Wrong color card (red-only OP13-004 is a leader; pick a red character)
+    red_char = next(
+        c for c in cat.cards.values() if c.category == "character" and c.colors == ("Red",) and c.standard_legal and not c.banned
+    )
+    wrong_color = base.copy()
+    wrong_color.cards[red_char.card_number] = 1
+    wrong_color.cards["OP18-093"] -= 1
+    assert any(red_char.card_number in e and "does not match" in e for e in validator.validate(wrong_color))
+
+    # Banned card (OP06-047)
+    banned_d = base.copy()
+    banned_d.cards["OP06-047"] = 1
+    banned_d.cards["OP18-093"] -= 1
+    assert any("OP06-047" in e and "banned" in e for e in validator.validate(banned_d))
+
+    # Banned pair (OP07-115 + EB04-058)
+    pair_d = base.copy()
+    pair_d.cards["OP07-115"] = 1
+    pair_d.cards["EB04-058"] = 1
+    pair_d.cards["OP18-093"] -= 2
+    assert any("OP07-115" in e and "EB04-058" in e for e in validator.validate(pair_d))
+
+    # Wrong total card count (49 and 51)
+    short_d = base.copy()
+    short_d.cards["OP18-093"] -= 1
+    assert any("exactly 50 cards" in e for e in validator.validate(short_d))
+
+    long_d = base.copy()
+    long_d.cards["OP18-093"] += 1
+    assert any("exactly 50 cards" in e for e in validator.validate(long_d))
+
+
+def test_leader_cost_restriction_enforced():
+    cat = _catalog()
+    validator = DeckValidator(cat)
+    restricted_leaders = [
+        c for c in cat.cards.values() if c.category == "leader" and (c.deck_type_restriction or c.deck_event_cost_limit is not None or c.deck_cost_limit is not None)
+    ]
+    assert restricted_leaders, "Expected at least one leader with deckbuilding restrictions"
+    ldr = restricted_leaders[0]
+    pool_ids = {c.card_number for c in validator.legal_pool(ldr.card_number)}
+    for card in cat.cards.values():
+        if ldr.deck_event_cost_limit is not None and card.category == "event" and (card.cost or 0) >= ldr.deck_event_cost_limit:
+            assert card.card_number not in pool_ids
+        if ldr.deck_cost_limit is not None and (card.cost or 0) >= ldr.deck_cost_limit:
+            assert card.card_number not in pool_ids
+        if ldr.deck_type_restriction and ldr.deck_type_restriction not in card.types:
+            assert card.card_number not in pool_ids
+
+
+def test_user_constraints_and_random_sampling():
+    cat = _catalog()
+    constraints = ConstraintsConfig(
+        locked_cards={"OP18-093": 5},
+        banned_cards=["OP05-077"],
+        min_2k_counters=12,
+        max_non_counters=20,
+    )
+    validator = DeckValidator(cat, constraints=constraints)
+    rng = random.Random(123)
+    for _ in range(5):
+        deck = validator.sample_random_deck("OP18-060", rng)
+        assert validator.validate(deck) == []
+        assert deck.cards.get("OP18-093", 0) >= 5
+        assert "OP05-077" not in deck.cards
+        prof = cat.deck_profile(deck)
+        assert prof["counter_2k"] >= 12
+        assert prof["non_counter"] <= 20
+
+
+def test_sim_text_roundtrip():
+    cat = _catalog()
+    deck = cat.default_community_deck("OP18-060")
+    assert deck is not None
+    text = deck.to_sim_text()
+    parsed = Deck.from_sim_text(text)
+    assert parsed.leader == deck.leader
+    assert parsed.cards == deck.cards
+
+
+def test_meta_standard_yaml_and_presets_valid():
+    cat = _catalog()
+    assets = json.loads(ASSETS_PATH.read_text(encoding="utf-8"))
+    validator = DeckValidator(cat)
+    opps = load_meta_opponents(DEFAULT_META_PATH)
+    assert len(opps) >= 8
+    for opp in opps:
+        assert opp.id in assets["decks"], f"Meta opponent {opp.id} missing from compact-assets.json"
+        asset = assets["decks"][opp.id]
+        deck = Deck(leader=asset["leader"], cards=asset["counts"])
+        errs = validator.validate(deck, check_user_constraints=False)
+        assert errs == [], f"Meta opponent {opp.id} invalid in Standard: {errs}"
+        adapter_path = ARTIFACTS / "models" / "model-v74-ppo" / f"scorer-adapter-{opp.leader.lower()}.json"
+        assert adapter_path.is_file(), f"Missing specialist adapter for {opp.leader}: {adapter_path}"
+
+    # Mirror weight integration
+    mirror = cat.default_community_deck("OP18-060")
+    assert mirror is not None
+    eff = build_effective_meta(opps, "OP18-060", True, 0.12, mirror.cards)
+    assert abs(sum(o.weight for o in eff) - 1.0) < 1e-9
+    mirror_entries = [o for o in eff if o.is_mirror]
+    assert len(mirror_entries) == 1
+    assert abs(mirror_entries[0].weight - 0.12) < 1e-9
+
+    for name in ("quick", "standard", "deep"):
+        p = load_preset(name, DEFAULT_PRESETS_PATH)
+        assert p.name == name
+        assert p.heldout_seeds > 0
