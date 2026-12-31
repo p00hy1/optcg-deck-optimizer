@@ -1,57 +1,58 @@
-# Built-in Extra-format Meta opponent field for weighted win-rate optimization.
+# Built-in Extra Grand Battle (EXTRA) Meta opponent field — updated Dec 2026.
 # Extra format skips Standard Block rotation while still enforcing official bans,
 # BANNED_PAIRS, color match, event_restricted, copyLimit, and Leader restrictions.
-# NOTE: Block 1 (OP01-OP04) rotated Leaders are not shipped in compact-assets.json,
-# so this field combines older pre-OP13 Leaders (OP05/OP09/ST10/EB05) with OP13/OP18
-# staples — all 10 exist in compact-assets.json, have specialist LoRA adapters in
-# model-v74-ppo, and represent 10 distinct color identities.
+# Weights synthesized from OnePieceDecklists Extra Grand Battle tier list (Dec 22, 2026)
+# and OP18 crossover staples. All 10 entries exist in compact-assets.json, pass Extra
+# legality validation, and include specialist LoRA adapters in `model-v74-ppo`.
+# When optimizing one of these leaders, `build_effective_meta()` automatically
+# deduplicates that leader from the external field so Mirror Match is never double-counted.
 opponents:
-  - id: "OP18-021#0"
-    name: "Franky (G/P)"
-    leader: "OP18-021"
+  - id: "OP17-039#0"
+    name: "Rocks.D.Xebec (U)"
+    leader: "OP17-039"
+    weight: 0.16
+
+  - id: "OP13-001#0"
+    name: "Monkey.D.Luffy (R/G)"
+    leader: "OP13-001"
+    weight: 0.16
+
+  - id: "ST30-001#0"
+    name: "Luffy & Ace (R/G)"
+    leader: "ST30-001"
     weight: 0.13
 
-  - id: "OP18-079#0"
-    name: "Spandam (B/Y)"
-    leader: "OP18-079"
-    weight: 0.12
-
-  - id: "OP18-060#0"
-    name: "Saint Gunko (P/B)"
-    leader: "OP18-060"
+  - id: "OP15-058#0"
+    name: "Enel (P)"
+    leader: "OP15-058"
     weight: 0.11
-
-  - id: "OP18-001#0"
-    name: "Karoo (R/U)"
-    leader: "OP18-001"
-    weight: 0.10
-
-  - id: "OP05-098#0"
-    name: "Enel (Y)"
-    leader: "OP05-098"
-    weight: 0.10
-
-  - id: "OP09-081#0"
-    name: "Marshall.D.Teach (B)"
-    leader: "OP09-081"
-    weight: 0.09
-
-  - id: "OP09-042#0"
-    name: "Buggy (U)"
-    leader: "OP09-042"
-    weight: 0.09
-
-  - id: "ST10-002#0"
-    name: "Monkey.D.Luffy (R/P)"
-    leader: "ST10-002"
-    weight: 0.09
-
-  - id: "EB05-010#0"
-    name: "Nico Robin (G/Y)"
-    leader: "EB05-010"
-    weight: 0.09
 
   - id: "OP13-004#0"
     name: "Sabo (R/B)"
     leader: "OP13-004"
+    weight: 0.09
+
+  - id: "OP05-098#0"
+    name: "Enel (Y)"
+    leader: "OP05-098"
     weight: 0.08
+
+  - id: "OP09-042#0"
+    name: "Buggy (U)"
+    leader: "OP09-042"
+    weight: 0.08
+
+  - id: "OP18-021#0"
+    name: "Franky (G/P)"
+    leader: "OP18-021"
+    weight: 0.07
+
+  - id: "OP18-060#0"
+    name: "Saint Gunko (P/B)"
+    leader: "OP18-060"
+    weight: 0.06
+
+  - id: "ST10-002#0"
+    name: "Monkey.D.Luffy (R/P)"
+    leader: "ST10-002"
+    weight: 0.06

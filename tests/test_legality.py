@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 from pathlib import Path
 
@@ -137,7 +138,12 @@ def test_meta_standard_yaml_and_presets_valid():
     assets = json.loads(ASSETS_PATH.read_text(encoding="utf-8"))
     validator = DeckValidator(cat)
     opps = load_meta_opponents(DEFAULT_META_PATH)
-    assert len(opps) >= 8
+    assert len(opps) == 12
+    assert math.isclose(sum(o.weight for o in opps), 1.0, rel_tol=1e-9)
+    opp_leaders = {o.leader for o in opps}
+    for required in ("OP09-042", "OP17-039", "OP18-021", "ST38-001", "ST10-002", "OP18-060", "EB05-010"):
+        assert required in opp_leaders, f"Expected top-tier leader {required} in meta_standard.yaml"
+
     for opp in opps:
         assert opp.id in assets["decks"], f"Meta opponent {opp.id} missing from compact-assets.json"
         asset = assets["decks"][opp.id]
@@ -147,14 +153,19 @@ def test_meta_standard_yaml_and_presets_valid():
         adapter_path = ARTIFACTS / "models" / "model-v74-ppo" / f"scorer-adapter-{opp.leader.lower()}.json"
         assert adapter_path.is_file(), f"Missing specialist adapter for {opp.leader}: {adapter_path}"
 
-    # Mirror weight integration
+    # Mirror weight integration & self-leader deduplication
     mirror = cat.default_community_deck("OP18-060")
     assert mirror is not None
     eff = build_effective_meta(opps, "OP18-060", True, 0.12, mirror.cards)
     assert abs(sum(o.weight for o in eff) - 1.0) < 1e-9
-    mirror_entries = [o for o in eff if o.is_mirror]
-    assert len(mirror_entries) == 1
-    assert abs(mirror_entries[0].weight - 0.12) < 1e-9
+    self_entries = [o for o in eff if o.leader == "OP18-060"]
+    assert len(self_entries) == 1
+    assert self_entries[0].is_mirror is True
+    assert abs(self_entries[0].weight - 0.12) < 1e-9
+
+    eff_no_mirror = build_effective_meta(opps, "OP18-060", False, 0.0, mirror.cards)
+    assert abs(sum(o.weight for o in eff_no_mirror) - 1.0) < 1e-9
+    assert [o for o in eff_no_mirror if o.leader == "OP18-060"] == []
 
     for name in ("quick", "standard", "deep"):
         p = load_preset(name, DEFAULT_PRESETS_PATH)

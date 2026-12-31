@@ -229,6 +229,9 @@ def build_effective_meta(
 ) -> list[MetaOpponent]:
     """Combine weighted Meta opponents with optional Mirror Match opponent."""
     opps = [o for o in base_opponents if not o.is_mirror and o.weight > 0]
+    non_self = [o for o in opps if o.leader.upper() != leader_id.upper()]
+    if non_self:
+        opps = non_self
     if include_mirror and mirror_cards and mirror_weight > 0:
         mw = min(max(mirror_weight, 0.01), 0.5)
         ext_norm = normalize_weights(opps)

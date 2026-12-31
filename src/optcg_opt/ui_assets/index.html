@@ -42,7 +42,7 @@
 
           <div class="field-group" id="single-leader-box">
             <label for="leader-search">搜尋並選擇領航 (Leader)</label>
-            <input type="search" id="leader-search" placeholder="輸入卡號或名稱，例如 OP18-060、Sabo、Franky..." autocomplete="off" />
+            <input type="search" id="leader-search" placeholder="輸入卡號或名稱，例如 OP09-042、Buggy、Rocks、OP18-060..." autocomplete="off" />
             <select id="leader-select" aria-label="選擇領航"></select>
             <div class="inline-meta" id="leader-meta-strip"></div>
           </div>
@@ -62,7 +62,7 @@
               </div>
               <div class="field">
                 <label>快速填入</label>
-                <button type="button" class="btn-secondary" id="btn-fill-top-leaders">填入 Top 3 (OP18-060/021/13-004)</button>
+                <button type="button" class="btn-secondary" id="btn-fill-top-leaders">填入 Top 4 (Buggy/Rocks/Franky/Gunko)</button>
               </div>
             </div>
           </div>
@@ -161,6 +161,10 @@
               </div>
             </div>
             <div class="meta-list" id="meta-sliders"></div>
+            <div class="meta-add-row">
+              <select id="select-add-meta-opp" aria-label="新增對手領航"></select>
+              <button type="button" class="btn-secondary" id="btn-add-meta-opp">+ 新增對手</button>
+            </div>
           </div>
 
           <div class="card">

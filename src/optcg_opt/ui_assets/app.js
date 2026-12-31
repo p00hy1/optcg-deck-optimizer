@@ -6,7 +6,7 @@
     boot: null,
     mode: "single",
     selectedLeader: "OP18-060",
-    multiLeaders: ["OP18-060", "OP18-021", "OP13-004"],
+    multiLeaders: ["OP09-042", "OP17-039", "OP18-021", "OP18-060"],
     metaWeights: [],
     pool: [],
     poolLeader: null,
@@ -175,6 +175,47 @@
     });
   }
 
+  const COLOR_CODE = { Red: "R", Green: "G", Blue: "U", Purple: "P", Black: "B", Yellow: "Y" };
+
+  function shortColors(colors) {
+    return (colors || []).map((c) => COLOR_CODE[c] || c.slice(0, 1)).join("/");
+  }
+
+  function isSelfMetaEntry(o) {
+    return state.mode === "single" && o.leader === state.selectedLeader;
+  }
+
+  function externalMetaTotal() {
+    const nonSelf = state.metaWeights.filter((o) => !isSelfMetaEntry(o));
+    const pool = nonSelf.length ? nonSelf : state.metaWeights;
+    return pool.reduce((acc, o) => acc + Math.max(0, o.weight), 0) || 1;
+  }
+
+  function populateAddMetaSelect() {
+    const sel = $("select-add-meta-opp");
+    if (!sel) return;
+    const fmt = $("select-format").value;
+    const existing = new Set(state.metaWeights.map((o) => o.leader));
+    clear(sel);
+    const items = (state.boot?.leaders || []).filter((l) => {
+      if (!l.hasCommunityDeck || l.banned) return false;
+      if (fmt === "standard" && !l.standardLegal) return false;
+      return !existing.has(l.cardNumber);
+    });
+    if (!items.length) {
+      sel.appendChild(el("option", { value: "" }, "（已無可新增領航）"));
+      sel.disabled = true;
+      return;
+    }
+    sel.disabled = false;
+    items.forEach((l) => {
+      const badge = l.hasAdapter ? "[專精]" : "[通用]";
+      sel.appendChild(
+        el("option", { value: l.cardNumber }, `${l.cardNumber} ${l.name} (${shortColors(l.colors)}) ${badge}`)
+      );
+    });
+  }
+
   function resetMetaForFormat() {
     const fmt = $("select-format").value;
     const raw = state.boot?.meta?.[fmt] || [];
@@ -185,41 +226,62 @@
       weight: Number(o.weight || 0.1),
     }));
     renderMetaSliders();
+    populateAddMetaSelect();
     updateCliPreview();
   }
 
   function renderMetaSliders() {
     const box = $("meta-sliders");
     clear(box);
-    const total = state.metaWeights.reduce((acc, o) => acc + Math.max(0, o.weight), 0) || 1;
+    const hasNonSelf = state.metaWeights.some((o) => !isSelfMetaEntry(o));
+    const total = externalMetaTotal();
     const mirrorOn = $("chk-mirror").checked;
     const mirrorW = mirrorOn ? Number($("input-mirror-weight").value) : 0;
     const scale = 1 - mirrorW;
     state.metaWeights.forEach((o, idx) => {
-      const row = el("div", { class: "meta-row" });
+      const selfDedupe = hasNonSelf && isSelfMetaEntry(o);
+      const row = el("div", { class: selfDedupe ? "meta-row is-self" : "meta-row" });
       const l = leaderObj(o.leader);
       const nameDiv = el("div", { class: "meta-name", title: `${o.id} ${o.name}` });
       if (l) nameDiv.appendChild(colorPips(l.colors));
       nameDiv.appendChild(document.createTextNode(o.name));
-      const slider = el("input", { type: "range", min: "0", max: "0.40", step: "0.01", value: String(o.weight) });
-      const pct = el("span", { class: "mono", style: "text-align:right" }, `${((o.weight / total) * scale * 100).toFixed(1)}%`);
+      const sliderAttrs = { type: "range", min: "0", max: "0.40", step: "0.01", value: String(o.weight) };
+      if (selfDedupe) sliderAttrs.disabled = "disabled";
+      const slider = el("input", sliderAttrs);
+      const pctText = selfDedupe ? "內戰" : `${((o.weight / total) * scale * 100).toFixed(1)}%`;
+      const pct = el("span", { class: "mono", style: "text-align:right" }, pctText);
       slider.addEventListener("input", () => {
         state.metaWeights[idx].weight = Number(slider.value);
         updateMetaPcts();
         updateCliPreview();
       });
-      row.append(nameDiv, slider, pct);
+      const rmBtn = el("button", { type: "button", class: "meta-remove-btn", title: "移除對手", "aria-label": `移除 ${o.name}` }, "×");
+      rmBtn.addEventListener("click", () => {
+        if (state.metaWeights.length <= 1) {
+          toast("至少需保留 1 位對手");
+          return;
+        }
+        state.metaWeights.splice(idx, 1);
+        renderMetaSliders();
+        populateAddMetaSelect();
+        updateCliPreview();
+      });
+      row.append(nameDiv, slider, pct, rmBtn);
       box.appendChild(row);
     });
   }
 
   function updateMetaPcts() {
-    const total = state.metaWeights.reduce((acc, o) => acc + Math.max(0, o.weight), 0) || 1;
+    const hasNonSelf = state.metaWeights.some((o) => !isSelfMetaEntry(o));
+    const total = externalMetaTotal();
     const mirrorW = $("chk-mirror").checked ? Number($("input-mirror-weight").value) : 0;
     const scale = 1 - mirrorW;
     const spans = $("meta-sliders").querySelectorAll(".meta-row > span.mono");
     state.metaWeights.forEach((o, i) => {
-      if (spans[i]) spans[i].textContent = `${((o.weight / total) * scale * 100).toFixed(1)}%`;
+      if (!spans[i]) return;
+      spans[i].textContent = (hasNonSelf && isSelfMetaEntry(o))
+        ? "內戰"
+        : `${((o.weight / total) * scale * 100).toFixed(1)}%`;
     });
   }
 
@@ -874,6 +936,7 @@
       document.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
       $("single-leader-box").classList.toggle("hidden", state.mode !== "single");
       $("multi-leader-box").classList.toggle("hidden", state.mode !== "multi");
+      renderMetaSliders();
       updateCliPreview();
     }));
 
@@ -901,6 +964,7 @@
       state.deckCards = {};
       state.poolLeader = null;
       renderLeaderMeta();
+      renderMetaSliders();
       updateCliPreview();
     });
     $("multi-leader-search").addEventListener("input", (e) => populateLeaderSelects(e.target.value, "multi-leader-select"));
@@ -913,9 +977,25 @@
       }
     });
     $("btn-fill-top-leaders").addEventListener("click", () => {
-      state.multiLeaders = ["OP18-060", "OP18-021", "OP13-004"];
+      state.multiLeaders = ["OP09-042", "OP17-039", "OP18-021", "OP18-060"];
       renderMultiChips();
       updateCliPreview();
+    });
+    $("btn-add-meta-opp").addEventListener("click", () => {
+      const id = $("select-add-meta-opp").value;
+      if (!id) return;
+      const l = leaderObj(id);
+      if (!l || state.metaWeights.some((o) => o.leader === id)) return;
+      state.metaWeights.push({
+        id: `${l.cardNumber}#0`,
+        name: `${l.name} (${shortColors(l.colors)})`,
+        leader: l.cardNumber,
+        weight: 0.05,
+      });
+      renderMetaSliders();
+      populateAddMetaSelect();
+      updateCliPreview();
+      toast(`已加入對手 ${l.cardNumber} ${l.name}`);
     });
 
     $("select-format").addEventListener("change", () => {
@@ -977,7 +1057,7 @@
         if (!leader && qty === 1) leader = cid;
         else cards[cid] = (cards[cid] || 0) + qty;
       });
-      if (leader) { state.selectedLeader = leader; $("leader-select").value = leader; renderLeaderMeta(); }
+      if (leader) { state.selectedLeader = leader; $("leader-select").value = leader; renderLeaderMeta(); renderMetaSliders(); }
       state.deckCards = cards;
       $("deck-import-box").classList.add("hidden");
       loadPoolIfNeeded(true);

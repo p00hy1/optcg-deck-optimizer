@@ -1,54 +1,75 @@
-# Built-in Standard (OP18) Meta opponent field for weighted win-rate optimization.
-# Every deck ID maps directly to open-optcg's compact-assets.json and has a
-# specialist LoRA adapter in model-v74-ppo.
-# Edit weights freely, or add custom opponents with an inline `cards:` mapping.
+# Built-in Standard (OP18 + ST37/ST38) Meta opponent field — updated Dec 2026.
+# Weights synthesized from late-December 2026 public tournament results:
+#   - OnePiece.gg OP18 Standard Tier List (982 decks / 13 events) & W52 Report (Dec 17–24)
+#   - ChinoizeCupStats OP18 (1,524 entries / 19 events through Dec 30, 2026)
+#   - Regionals & CS: Alicante (1,536p), Rungis, Osaka CS, Tokyo CS, Taiwan CS (Dec 18)
+#   - OnePieceDecklists OP18 Tier List (updated Dec 23, 2026)
+#
+# All 12 default entries exist in compact-assets.json (`{leader}#0`), pass Standard
+# legality validation, and include specialist LoRA adapters in `model-v74-ppo`.
+# When optimizing one of these leaders, `build_effective_meta()` automatically
+# deduplicates that leader from the external field so Mirror Match is never double-counted.
+#
+# Notable non-adapter meta contenders (available via the Web UI "+ 新增對手" selector
+# using the base scorer): OP14-001#0 Trafalgar Law (R, Tier B), OP14-041#0 Boa Hancock
+# (U/Y, ChinoizeCup #155 winner), OP12-061#0 Donquixote Rosinante (P/Y, Taiwan CS Top 8).
 opponents:
-  - id: "OP18-021#0"
-    name: "Franky (G/P)"
-    leader: "OP18-021"
-    weight: 0.14
-
-  - id: "OP18-079#0"
-    name: "Spandam (B/Y)"
-    leader: "OP18-079"
-    weight: 0.13
-
-  - id: "OP13-004#0"
-    name: "Sabo (R/B)"
-    leader: "OP13-004"
-    weight: 0.12
+  - id: "OP09-042#0"
+    name: "Buggy (U)"
+    leader: "OP09-042"
+    weight: 0.15
 
   - id: "OP17-039#0"
     name: "Rocks.D.Xebec (U)"
     leader: "OP17-039"
-    weight: 0.11
+    weight: 0.15
 
-  - id: "OP18-001#0"
-    name: "Karoo (R/U)"
-    leader: "OP18-001"
+  - id: "OP18-021#0"
+    name: "Franky (G/P)"
+    leader: "OP18-021"
+    weight: 0.12
+
+  - id: "ST38-001#0"
+    name: "Mr.0(Crocodile) (U/B)"
+    leader: "ST38-001"
     weight: 0.10
 
-  - id: "OP18-022#0"
-    name: "Monkey.D.Luffy (G)"
-    leader: "OP18-022"
+  - id: "ST10-002#0"
+    name: "Monkey.D.Luffy (R/P)"
+    leader: "ST10-002"
     weight: 0.09
 
-  - id: "OP18-041#0"
-    name: "Ms. All Sunday (U)"
-    leader: "OP18-041"
-    weight: 0.09
+  - id: "OP18-060#0"
+    name: "Saint Gunko (P/B)"
+    leader: "OP18-060"
+    weight: 0.08
+
+  - id: "EB05-010#0"
+    name: "Nico Robin (G/Y)"
+    leader: "EB05-010"
+    weight: 0.08
 
   - id: "OP15-058#0"
     name: "Enel (P)"
     leader: "OP15-058"
-    weight: 0.08
-
-  - id: "ST38-001#0"
-    name: "Mr.0 Crocodile (U/B)"
-    leader: "ST38-001"
     weight: 0.07
 
-  - id: "OP09-081#0"
-    name: "Marshall.D.Teach (B)"
-    leader: "OP09-081"
-    weight: 0.07
+  - id: "ST30-001#0"
+    name: "Luffy & Ace (R/G)"
+    leader: "ST30-001"
+    weight: 0.05
+
+  - id: "OP13-004#0"
+    name: "Sabo (R/B)"
+    leader: "OP13-004"
+    weight: 0.04
+
+  - id: "OP18-079#0"
+    name: "Spandam (B/Y)"
+    leader: "OP18-079"
+    weight: 0.04
+
+  - id: "OP05-098#0"
+    name: "Enel (Y)"
+    leader: "OP05-098"
+    weight: 0.03

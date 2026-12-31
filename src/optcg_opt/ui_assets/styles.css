@@ -386,12 +386,28 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
 .meta-list { display: flex; flex-direction: column; gap: 8px; max-height: 310px; overflow-y: auto; padding-right: 4px; }
 .meta-row {
   display: grid;
-  grid-template-columns: minmax(120px, 1.2fr) minmax(90px, 1fr) 52px;
+  grid-template-columns: minmax(120px, 1.2fr) minmax(80px, 1fr) 56px 24px;
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
 }
+.meta-row.is-self { opacity: 0.6; }
 .meta-name { display: flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta-remove-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.meta-remove-btn:hover { background: var(--surface-2, rgba(128, 128, 128, 0.14)); color: var(--ink); }
+.meta-add-row { display: flex; gap: 8px; margin-top: 10px; }
+.meta-add-row select { flex: 1; min-width: 0; }
 
 /* Code / Log */
 .code-box, .log-box {

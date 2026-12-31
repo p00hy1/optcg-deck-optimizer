@@ -204,7 +204,7 @@ import os
 
 MODE = "single" #@param ["single", "multi"]
 LEADER_ID = "OP18-060" #@param {type:"string"}
-LEADERS = "OP18-060,OP18-021,OP13-004" #@param {type:"string"}
+LEADERS = "OP09-042,OP17-039,OP18-021,OP18-060" #@param {type:"string"}
 DYNAMIC_META_ROUNDS = 1 #@param {type:"integer"}
 
 PRESET = "standard" #@param ["quick", "standard", "deep"]
