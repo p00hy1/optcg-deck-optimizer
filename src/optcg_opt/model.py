@@ -49,6 +49,7 @@ OPTION_INDEX = 5
 OPTION_ROW_COLUMN = 22
 PLAY_CARD_TYPE = 1
 PLAY_PAYOFF_COLUMNS = (10, 11, 12, 13, 15, *range(28, 47))
+_PLAY_PAYOFF_COLS_ARR = np.asarray(PLAY_PAYOFF_COLUMNS, dtype=np.intp)
 
 V4_CARD_NUMBERS = 20
 V5_CARD_NUMBERS = 27
@@ -559,6 +560,8 @@ def load_compact_pack(
 ) -> tuple[CompactScorerPyTorch, LoadedPackMeta]:
     """Load `scorer-model.json` and optional `scorer-adapter-*.json` into PyTorch."""
     dev = resolve_device(device)
+    if dev.type == "cuda" and hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision("high")
     pack = json.loads(Path(pack_path).read_text(encoding="utf-8"))
     if pack.get("kind") not in ("compact", "compact-scorer"):
         raise ValueError(f"Expected compact pack, got kind={pack.get('kind')!r}")
@@ -746,9 +749,12 @@ def collate_decisions(
     B = len(decisions)
     parsed_cards: list[np.ndarray] = []
     parsed_own: list[np.ndarray] = []
-    parsed_opt_idx: list[np.ndarray] = []
-    parsed_opt_num: list[np.ndarray] = []
+    parsed_opts: list[np.ndarray] = []
     globs = np.zeros((B, expected_globs), dtype=np.float32)
+    searched_col = OPTION_INDEX + OPTION_ROW_COLUMN
+    use_two_zone_fast = len(POOLED_ZONES) == 2
+    pz0 = POOLED_ZONES[0] if use_two_zone_fast else 0
+    pz1 = POOLED_ZONES[1] if use_two_zone_fast else 0
 
     for b, d in enumerate(decisions):
         comp = d["compact"]
@@ -763,33 +769,25 @@ def collate_decisions(
             cards_raw = cards_raw.reshape(-1, CARD_INDEX + expected_card_nums)
         parsed_cards.append(cards_raw)
         if len(cards_raw):
-            own = np.flatnonzero(~np.isin(cards_raw[:, 1], POOLED_ZONES))
+            if use_two_zone_fast:
+                z_col = cards_raw[:, 1]
+                own = np.flatnonzero((z_col != pz0) & (z_col != pz1))
+            else:
+                own = np.flatnonzero(~np.isin(cards_raw[:, 1], POOLED_ZONES))
         else:
             own = np.empty((0,), dtype=np.int64)
         parsed_own.append(own)
 
-        opts_raw = np.asarray(comp["options"], dtype=np.float32).copy()
+        opts_raw = np.asarray(comp["options"], dtype=np.float32)
         if opts_raw.size == 0:
             opts_raw = np.empty((0, OPTION_INDEX + expected_opts), dtype=np.float32)
         elif opts_raw.ndim == 1:
             opts_raw = opts_raw.reshape(-1, OPTION_INDEX + expected_opts)
-        if not play_payoff and opts_raw.size > 0:
-            _mask_play_payoff_inplace(opts_raw)
-        searched_col = OPTION_INDEX + OPTION_ROW_COLUMN
-        if opts_raw.shape[1] > searched_col:
-            searched = opts_raw[:, searched_col : searched_col + 1]
-        else:
-            searched = np.full((opts_raw.shape[0], 1), -1.0, dtype=np.float32)
-        opt_idx = np.concatenate([opts_raw[:, :OPTION_INDEX], searched], axis=1).astype(np.int32)
-        opt_num = opts_raw[:, OPTION_INDEX:].copy()
-        if opt_num.shape[1] > OPTION_ROW_COLUMN:
-            opt_num[:, OPTION_ROW_COLUMN] = 0.0
-        parsed_opt_idx.append(opt_idx)
-        parsed_opt_num.append(opt_num)
+        parsed_opts.append(opts_raw)
 
     max_c = max((len(c) for c in parsed_cards), default=0)
     max_s = max((len(o) for o in parsed_own), default=0)
-    max_k = max((len(o) for o in parsed_opt_idx), default=1)
+    max_k = max((len(o) for o in parsed_opts), default=1)
     C = _fit_bucket(max_c, CARD_BUCKETS)
     S = _fit_bucket(max_s, CARD_BUCKETS)
     K = _fit_bucket(max_k, OPTION_BUCKETS)
@@ -806,33 +804,46 @@ def collate_decisions(
         c_arr = parsed_cards[b]
         n_c = len(c_arr)
         if n_c:
-            card_idx[b, :n_c] = c_arr[:, :CARD_INDEX].astype(np.int32)
+            card_idx[b, :n_c] = c_arr[:, :CARD_INDEX]
             w_c = min(max(0, c_arr.shape[1] - CARD_INDEX), expected_card_nums)
             if w_c:
                 card_num[b, :n_c, :w_c] = c_arr[:, CARD_INDEX : CARD_INDEX + w_c]
             card_mask[b, :n_c] = True
         own = parsed_own[b]
         if len(own):
-            sequence[b, : len(own)] = own.astype(np.int32)
-        oi_arr = parsed_opt_idx[b]
-        on_arr = parsed_opt_num[b]
-        n_k = len(oi_arr)
+            sequence[b, : len(own)] = own
+        o_arr = parsed_opts[b]
+        n_k = len(o_arr)
         if n_k:
-            option_idx[b, :n_k] = oi_arr
-            w_o = min(on_arr.shape[1], expected_opts)
+            idx_cols = min(o_arr.shape[1], OPTION_INDEX)
+            if idx_cols:
+                option_idx[b, :n_k, :idx_cols] = o_arr[:, :idx_cols]
+            if o_arr.shape[1] > searched_col:
+                option_idx[b, :n_k, 5] = o_arr[:, searched_col]
+            w_o = min(max(0, o_arr.shape[1] - OPTION_INDEX), expected_opts)
             if w_o:
-                option_num[b, :n_k, :w_o] = on_arr[:, :w_o]
+                option_num[b, :n_k, :w_o] = o_arr[:, OPTION_INDEX : OPTION_INDEX + w_o]
+                if w_o > OPTION_ROW_COLUMN:
+                    option_num[b, :n_k, OPTION_ROW_COLUMN] = 0.0
+                if not play_payoff:
+                    play_rows = o_arr[:, 0] == PLAY_CARD_TYPE
+                    if np.any(play_rows):
+                        valid_cols = _PLAY_PAYOFF_COLS_ARR[_PLAY_PAYOFF_COLS_ARR < w_o]
+                        if valid_cols.size:
+                            sub_num = option_num[b, :n_k]
+                            sub_num[np.ix_(play_rows, valid_cols)] = 0.0
             option_mask[b, :n_k] = True
 
+    nb = device.type == "cuda"
     return {
-        "glob": torch.from_numpy(globs).to(device),
-        "card_idx": torch.from_numpy(card_idx).to(device),
-        "card_num": torch.from_numpy(card_num).to(device),
-        "card_mask": torch.from_numpy(card_mask).to(device),
-        "sequence": torch.from_numpy(sequence).to(device),
-        "option_idx": torch.from_numpy(option_idx).to(device),
-        "option_num": torch.from_numpy(option_num).to(device),
-        "option_mask": torch.from_numpy(option_mask).to(device),
+        "glob": torch.from_numpy(globs).to(device, non_blocking=nb),
+        "card_idx": torch.from_numpy(card_idx).to(device, non_blocking=nb),
+        "card_num": torch.from_numpy(card_num).to(device, non_blocking=nb),
+        "card_mask": torch.from_numpy(card_mask).to(device, non_blocking=nb),
+        "sequence": torch.from_numpy(sequence).to(device, non_blocking=nb),
+        "option_idx": torch.from_numpy(option_idx).to(device, non_blocking=nb),
+        "option_num": torch.from_numpy(option_num).to(device, non_blocking=nb),
+        "option_mask": torch.from_numpy(option_mask).to(device, non_blocking=nb),
     }
 
 

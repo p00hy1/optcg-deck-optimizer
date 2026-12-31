@@ -150,3 +150,61 @@ def test_parse_replay_timeline_real_rust_game():
         for txt in all_texts
     )
     assert not any("p1-card-" in txt or "p2-card-" in txt for txt in all_texts)
+
+
+def test_live_progress_unit_mode_and_stale_checkpoint_invalidation(tmp_path: Path):
+    from optcg_opt.coevolution import _downstream_after_stage, _invalidate_stale_checkpoints
+
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    ckpt_dir = tmp_path / "checkpoints"
+    tracker = LiveProgressTracker(ckpt_dir, "OP18-060", cat, write_interval_s=0.01)
+    tracker.start_stage("stage2_ppo", "Stage 2 PPO LoRA", stage_games_total=None, detail="init")
+    time.sleep(0.05)
+    tracker.set_stage_progress(25, 100, delta_games=3, detail="iter 1/2", force=True)
+    raw = json.loads(tracker.status_path.read_text(encoding="utf-8"))
+    assert raw["stage_pct"] == 25.0
+    assert raw["total_games_done"] == 3
+    assert raw["stage_games_done"] == 3
+    assert raw["games_per_sec"] > 0
+    assert raw["stage_eta_s"] is not None and raw["stage_eta_s"] > 0
+
+    # Zero delta_games updates unit progress without double-counting games
+    tracker.set_stage_progress(50, 100, delta_games=0, detail="iter 1/2 done", force=True)
+    raw2 = json.loads(tracker.status_path.read_text(encoding="utf-8"))
+    assert raw2["stage_pct"] == 50.0
+    assert raw2["total_games_done"] == 3
+
+    # start_stage clears unit mode
+    tracker.start_stage("stage3_ga", "Stage 3 GA", stage_games_total=200)
+    raw3 = json.loads(tracker.status_path.read_text(encoding="utf-8"))
+    assert raw3["stage_pct"] == 0.0
+
+    # Stale checkpoint invalidation removes downstream files while leaving upstream untouched
+    for fname in (
+        "stage1_screening.json",
+        "stage1_ga.json",
+        "stage2_ppo_c0.json",
+        "stage3_ga_c0.json",
+        "stage2_ppo_c1.json",
+        "stage3_ga_c1.json",
+        "polish.json",
+        "heldout_validation.json",
+        "attribution.json",
+    ):
+        (ckpt_dir / fname).write_text("{}", encoding="utf-8")
+
+    removed = _invalidate_stale_checkpoints(
+        ckpt_dir, _downstream_after_stage(ckpt_dir, "stage2_ppo", cycle=1)
+    )
+    assert set(removed) == {
+        "stage3_ga_c1.json",
+        "polish.json",
+        "heldout_validation.json",
+        "attribution.json",
+    }
+    assert (ckpt_dir / "stage1_screening.json").is_file()
+    assert (ckpt_dir / "stage1_ga.json").is_file()
+    assert (ckpt_dir / "stage2_ppo_c0.json").is_file()
+    assert (ckpt_dir / "stage3_ga_c0.json").is_file()
+    assert (ckpt_dir / "stage2_ppo_c1.json").is_file()
+

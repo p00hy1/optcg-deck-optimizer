@@ -132,6 +132,8 @@ class LiveProgressTracker:
 
         now = time.time()
         self._last_write_t = 0.0
+        self._stage_unit_done: int | None = None
+        self._stage_unit_total: int | None = None
         self._state: dict[str, Any] = {
             "leader": leader_id,
             "started_at": now,
@@ -164,7 +166,18 @@ class LiveProgressTracker:
             rate = 0.0
         self._state["games_per_sec"] = round(rate, 2)
 
-        if total is not None and int(total) > 0:
+        if self._stage_unit_total is not None and self._stage_unit_total > 0:
+            u_done = max(0, int(self._stage_unit_done or 0))
+            u_total = int(self._stage_unit_total)
+            pct = min(100.0, max(0.0, (u_done / u_total) * 100.0))
+            self._state["stage_pct"] = round(pct, 2)
+            if u_done > 0:
+                u_rate = u_done / stage_elapsed
+                rem_u = max(0, u_total - u_done)
+                self._state["stage_eta_s"] = round(rem_u / u_rate, 1) if u_rate > 0.0 else None
+            else:
+                self._state["stage_eta_s"] = None
+        elif total is not None and int(total) > 0:
             total_i = int(total)
             pct = min(100.0, max(0.0, (done / total_i) * 100.0))
             self._state["stage_pct"] = round(pct, 2)
@@ -192,6 +205,8 @@ class LiveProgressTracker:
         detail: str = "",
     ) -> None:
         now = time.time()
+        self._stage_unit_done = None
+        self._stage_unit_total = None
         self._state["finished"] = False
         self._state["stage_id"] = stage_id
         self._state["stage_label"] = stage_label
@@ -200,6 +215,25 @@ class LiveProgressTracker:
         self._state["stage_games_total"] = int(stage_games_total) if stage_games_total is not None else None
         self._state["detail"] = detail
         self.flush(force=True)
+
+    def set_stage_progress(
+        self,
+        done_units: int,
+        total_units: int,
+        *,
+        delta_games: int = 0,
+        detail: str | None = None,
+        force: bool = False,
+    ) -> None:
+        if delta_games > 0:
+            dg = int(delta_games)
+            self._state["total_games_done"] = int(self._state["total_games_done"]) + dg
+            self._state["stage_games_done"] = int(self._state["stage_games_done"]) + dg
+        self._stage_unit_done = max(0, int(done_units))
+        self._stage_unit_total = max(1, int(total_units))
+        if detail is not None:
+            self._state["detail"] = detail
+        self.flush(force=force)
 
     def set_stage_total(
         self,
@@ -303,6 +337,8 @@ class LiveProgressTracker:
         return entry
 
     def finish(self, detail: str = "所有階段已完成") -> None:
+        self._stage_unit_done = None
+        self._stage_unit_total = None
         self._state["finished"] = True
         self._state["stage_id"] = "completed"
         self._state["stage_label"] = "已完成"

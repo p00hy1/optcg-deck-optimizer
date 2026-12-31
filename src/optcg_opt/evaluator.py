@@ -284,6 +284,20 @@ def _select_balanced_traces(
     return traces
 
 
+def _default_max_gpu_specialists(device: torch.device) -> int:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 24
+    try:
+        total_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+    except (RuntimeError, ValueError, AttributeError, OSError):
+        return 12
+    if total_gb >= 14.0:
+        return 24
+    if total_gb >= 8.0:
+        return 12
+    return 6
+
+
 class PairedEvaluator:
     """High-throughput GPU-batched paired-seed evaluator against weighted Meta + Mirror."""
 
@@ -296,9 +310,9 @@ class PairedEvaluator:
         meta_opponents: list[MetaOpponent],
         *,
         device: torch.device,
-        batch_size: int = 256,
+        batch_size: int = 512,
         use_amp: bool | None = None,
-        max_gpu_specialists: int = 6,
+        max_gpu_specialists: int | None = None,
         on_games_delta: Callable[[int, int, int], None] | None = None,
     ) -> None:
         self.env = env
@@ -307,13 +321,20 @@ class PairedEvaluator:
         self.adapters_dir = Path(adapters_dir)
         self.meta_opponents = list(meta_opponents)
         self.device = device
+        if self.device.type == "cuda" and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
         self.batch_size = max(1, int(batch_size))
         self.use_amp = (
             autocast_bfloat16_enabled(device, True)
             if use_amp is None
             else autocast_bfloat16_enabled(device, bool(use_amp))
         )
-        self.max_gpu_specialists = max(1, int(max_gpu_specialists))
+        resolved_cap = (
+            _default_max_gpu_specialists(device)
+            if max_gpu_specialists is None
+            else max(1, int(max_gpu_specialists))
+        )
+        self.max_gpu_specialists = resolved_cap
         self.on_games_delta = on_games_delta
         self._max_cpu_specialists = max(24, self.max_gpu_specialists * 2)
         self._evicted_since_empty_cache = False
@@ -497,20 +518,24 @@ class PairedEvaluator:
         trace_win_opps: list[set[str]] = [set() for _ in decks]
         trace_loss_opps: list[set[str]] = [set() for _ in decks]
 
-        # Build job queue
+        # Build job queue grouped by opponent to maximize GPU batch saturation
         jobs: list[dict[str, Any]] = []
+        cand_assets = [
+            (deck.short_id(), deck.to_deck_asset(seed_key=deck.leader)) for deck in decks
+        ]
         next_slot_id = 1
-        for d_idx, deck in enumerate(decks):
-            cand_asset = deck.to_deck_asset(seed_key=deck.leader)
-            cand_id = deck.short_id()
-            for opp in opps:
-                opp_asset = (
-                    Deck(leader=opp.leader, cards=opp.cards).to_deck_asset(seed_key=f"opp-{opp.id}")
-                    if opp.cards
-                    else None
-                )
-                opp_model_key = opp.leader.upper()
-                seeds = seed_map.get(opp.id, [])
+        for opp in opps:
+            seeds = seed_map.get(opp.id, [])
+            if not seeds:
+                continue
+            opp_asset = (
+                Deck(leader=opp.leader, cards=opp.cards).to_deck_asset(seed_key=f"opp-{opp.id}")
+                if opp.cards
+                else None
+            )
+            opp_model_key = opp.leader.upper()
+            for d_idx in range(len(decks)):
+                cand_id, cand_asset = cand_assets[d_idx]
                 for s_idx, seed in enumerate(seeds):
                     for cand_seat in ("p1", "p2"):
                         spec: dict[str, Any] = {
@@ -624,15 +649,24 @@ class PairedEvaluator:
             if record_traces_count > 0 and "trace" in res:
                 pool = trace_wins[d_idx] if won else trace_losses[d_idx]
                 seen_opps = trace_win_opps[d_idx] if won else trace_loss_opps[d_idx]
-                target = (record_traces_count + 1) // 2 if won else record_traces_count // 2
-                # Always keep up to target traces; beyond target (for backfill), prefer new opponents
-                # and cap pool size strictly at record_traces_count to bound memory.
+                # Preserve opponent diversity under opponent-grouped execution by replacing
+                # a duplicate opponent entry once the pool reaches record_traces_count.
                 if len(pool) < record_traces_count:
-                    if len(pool) < target or opp.id not in seen_opps or target == 0:
-                        pool.append((job, res))
+                    pool.append((job, res))
+                    seen_opps.add(opp.id)
+                elif opp.id not in seen_opps:
+                    counts: dict[str, int] = {}
+                    for p_job, _ in pool:
+                        pid = p_job["opp"].id
+                        counts[pid] = counts.get(pid, 0) + 1
+                    dup_idx: int | None = None
+                    for idx in range(len(pool) - 1, -1, -1):
+                        if counts.get(pool[idx][0]["opp"].id, 0) > 1:
+                            dup_idx = idx
+                            break
+                    if dup_idx is not None:
+                        pool[dup_idx] = (job, res)
                         seen_opps.add(opp.id)
-                    elif len(pool) < record_traces_count:
-                        pool.append((job, res))
 
         def _fill_slots() -> None:
             nonlocal job_cursor
@@ -686,6 +720,21 @@ class PairedEvaluator:
 
                 chosen_actions: dict[int, int] = {}
 
+                def _record_played_opt(
+                    sid: int, obs: dict[str, Any], a_idx: int, is_cand: bool
+                ) -> None:
+                    if is_cand and track_cards and sid in card_track:
+                        opts_arr = obs["compact"]["options"]
+                        if 0 <= a_idx < len(opts_arr) and opts_arr.shape[1] > 4:
+                            opt_type = int(opts_arr[a_idx, 0])
+                            opt_card_row = int(opts_arr[a_idx, 4])
+                            if opt_type in (1, 5, 6) and 0 <= opt_card_row < len(
+                                self.row_to_card_id
+                            ):
+                                card_track[sid]["played"].add(
+                                    self.row_to_card_id[opt_card_row]
+                                )
+
                 def _pick_actions(
                     model: CompactScorerPyTorch,
                     meta: LoadedPackMeta,
@@ -695,15 +744,24 @@ class PairedEvaluator:
                 ) -> None:
                     if not items:
                         return
+                    multi_items: list[tuple[int, dict[str, Any]]] = []
+                    for sid, obs in items:
+                        if len(obs["compact"]["options"]) <= 1:
+                            out_actions[sid] = 0
+                            _record_played_opt(sid, obs, 0, is_cand)
+                        else:
+                            multi_items.append((sid, obs))
+                    if not multi_items:
+                        return
                     probs_list, _ = score_decisions_batch(
                         model,
                         meta,
-                        [obs for _, obs in items],
+                        [obs for _, obs in multi_items],
                         device=self.device,
                         chunk_size=self.batch_size,
                         use_amp=self.use_amp,
                     )
-                    for (sid, obs), probs in zip(items, probs_list):
+                    for (sid, obs), probs in zip(multi_items, probs_list):
                         if sample and len(probs) > 1:
                             p = probs.astype(np.float64)
                             p_sum = float(p.sum())
@@ -716,17 +774,7 @@ class PairedEvaluator:
                         else:
                             a_idx = int(np.argmax(probs))
                         out_actions[sid] = a_idx
-                        if is_cand and track_cards and sid in card_track:
-                            opts_arr = obs["compact"]["options"]
-                            if 0 <= a_idx < len(opts_arr) and opts_arr.shape[1] > 4:
-                                opt_type = int(opts_arr[a_idx, 0])
-                                opt_card_row = int(opts_arr[a_idx, 4])
-                                if opt_type in (1, 5, 6) and 0 <= opt_card_row < len(
-                                    self.row_to_card_id
-                                ):
-                                    card_track[sid]["played"].add(
-                                        self.row_to_card_id[opt_card_row]
-                                    )
+                        _record_played_opt(sid, obs, a_idx, is_cand)
 
                 _pick_actions(
                     cand_m, cand_meta, cand_group, is_cand=True, out_actions=chosen_actions

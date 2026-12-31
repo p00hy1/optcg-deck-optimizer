@@ -367,3 +367,68 @@ def test_live_status_leading_deck_and_replay_timeline_endpoints(ui_url):
         _http_post(f"{base}/api/runs/stop", {})
 
 
+def test_multicycle_active_pill_reuse_addr_polling_retry_and_cell3b_reload(ui_url):
+    base, runs_dir = ui_url
+    run_name = "cycle2_active_run"
+    ckpt = runs_dir / run_name / "checkpoints"
+    ckpt.mkdir(parents=True)
+    # Cycle 0 PPO already finished, but Cycle 2 PPO is actively running
+    (ckpt / "stage2_ppo_c0.json").write_text("{}", encoding="utf-8")
+    (ckpt / "polish.json").write_text("{}", encoding="utf-8")
+    (ckpt / "live_status.json").write_text(
+        json.dumps(
+            {
+                "leader": "OP18-060",
+                "stage_id": "stage2_ppo",
+                "stage_label": "Stage 2 PPO LoRA (輪次 2/2)",
+                "stage_games_done": 12,
+                "stage_games_total": None,
+                "stage_pct": 42.0,
+                "games_per_sec": 1.2,
+                "stage_eta_s": 60.0,
+                "total_games_done": 500,
+                "detail": "iter 4/28",
+                "leading_deck": None,
+                "live_replays": [],
+                "finished": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    server = create_ui_server(ARTIFACTS, runs_dir, host="127.0.0.1", port=0)
+    try:
+        assert server.allow_reuse_address is True
+    finally:
+        server.server_close()
+
+    code_s, _ = _http_post(
+        f"{base}/api/runs/start",
+        {"run_name": run_name, "mode": "single", "leader": "OP18-060"},
+    )
+    assert code_s == 202
+    try:
+        _, raw_st, _ = _http_get(f"{base}/api/runs/status")
+        st = json.loads(raw_st)
+        ppo_stage = next(sg for sg in st["stages"] if sg["id"] == "stage2_ppo")
+        assert ppo_stage["active"] is True
+        assert ppo_stage["done"] is False
+    finally:
+        _http_post(f"{base}/api/runs/stop", {})
+
+    js_body = UI_APP_JS.read_text(encoding="utf-8")
+    assert "pollFailCount" in js_body
+    assert "pollInFlight" in js_body
+    assert "連線暫時中斷，自動重試中" in js_body
+    assert "innerHTML" not in js_body
+
+    nb_path = REPO_ROOT / "notebooks" / "OPTCG_Deck_Optimizer_Colab.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cells = ["".join(c.get("source", [])) for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+    cell3b = next(src for src in cells if src.startswith("#@title 3B."))
+    assert "sys.modules.pop" in cell3b
+    assert "_ACTIVE_COLAB_SERVER" in cell3b
+    assert cell3b.index("sys.modules.pop") < cell3b.index("from optcg_opt.ui_server import launch_colab_ui")
+
+
+

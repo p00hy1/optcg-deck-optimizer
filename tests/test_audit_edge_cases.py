@@ -730,3 +730,100 @@ def test_setup_engine_manifest_script_hashes_and_idempotence(tmp_path: Path):
     # Non-dict manifest JSON invalidates cache safely
     (cache_dir / "manifest.json").write_text("[]", encoding="utf-8")
     assert setup_engine.is_cache_valid(cache_dir, expected) is False
+
+
+def test_collate_decisions_no_mutation_and_play_payoff_masking():
+    from optcg_opt.model import PLAY_CARD_TYPE, PLAY_PAYOFF_COLUMNS, POOLED_ZONES
+
+    cards = np.zeros((4, 2 + 38), dtype=np.float32)
+    cards[:, 0] = [0.0, 1.0, 2.0, 3.0]
+    cards[:, 1] = [0.0, float(POOLED_ZONES[0]), 4.0, float(POOLED_ZONES[1])]
+    opts = np.ones((2, OPTION_INDEX + 127), dtype=np.float32) * 3.0
+    opts[0, 0] = float(PLAY_CARD_TYPE)
+    opts[1, 0] = 0.0
+    opts[:, OPTION_INDEX + OPTION_ROW_COLUMN] = 7.0
+    opts_orig = opts.copy()
+
+    dec = {
+        "compact": {
+            "global": np.ones((47,), dtype=np.float32),
+            "cards": cards,
+            "options": opts,
+        }
+    }
+
+    batch_masked = collate_decisions(
+        [dec],
+        device=torch.device("cpu"),
+        expected_globs=47,
+        expected_card_nums=38,
+        expected_opts=127,
+        play_payoff=False,
+    )
+    # Caller's options array must NOT be mutated
+    assert np.array_equal(opts, opts_orig)
+    # Pooled zones excluded from sequence
+    seq_vals = [int(v) for v in batch_masked["sequence"][0].tolist() if v >= 0]
+    assert seq_vals == [0, 2]
+    # OPTION_ROW_COLUMN extracted into option_idx[..., 5] and zeroed in option_num
+    assert int(batch_masked["option_idx"][0, 0, 5]) == 7
+    assert float(batch_masked["option_num"][0, 0, OPTION_ROW_COLUMN]) == 0.0
+    # Payoff columns zeroed on PLAY_CARD_TYPE row only when play_payoff=False
+    for c in PLAY_PAYOFF_COLUMNS:
+        assert float(batch_masked["option_num"][0, 0, c]) == 0.0
+        assert float(batch_masked["option_num"][0, 1, c]) == 3.0
+
+    batch_unmasked = collate_decisions(
+        [dec],
+        device=torch.device("cpu"),
+        expected_globs=47,
+        expected_card_nums=38,
+        expected_opts=127,
+        play_payoff=True,
+    )
+    for c in PLAY_PAYOFF_COLUMNS:
+        assert float(batch_unmasked["option_num"][0, 0, c]) == 3.0
+
+
+def test_evaluator_default_cap_and_one_option_short_circuit_and_grouped_traces():
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    deck = cat.default_community_deck("OP18-060")
+    assert deck is not None
+
+    with _make_env(workers=2) as env:
+        ev = PairedEvaluator(
+            env,
+            cat,
+            PACK_PATH,
+            ADAPTERS_DIR,
+            _sample_opps(3),
+            device=torch.device("cpu"),
+            batch_size=16,
+        )
+        assert ev.max_gpu_specialists >= 12
+
+        # Spy on score_decisions_batch inside evaluator module: no <=1-option decision should enter GPU
+        import optcg_opt.evaluator as ev_mod
+
+        seen_opt_counts: list[int] = []
+        orig_score = ev_mod.score_decisions_batch
+
+        def _spy_score(*args, **kwargs):
+            decisions = args[2]
+            for d in decisions:
+                seen_opt_counts.append(len(d["compact"]["options"]))
+            return orig_score(*args, **kwargs)
+
+        with patch.object(ev_mod, "score_decisions_batch", side_effect=_spy_score):
+            res = ev.evaluate(
+                deck,
+                total_seeds=3,
+                seed_prefix="sc-trace",
+                record_traces_count=2,
+                track_cards=True,
+            )
+        assert res.total_games == 6
+        assert len(seen_opt_counts) > 0
+        assert all(c > 1 for c in seen_opt_counts)
+        assert len(res.traces) == 2
+

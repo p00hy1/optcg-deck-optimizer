@@ -121,3 +121,102 @@ def test_ppo_lora_step_updates_only_lora_and_exports_valid_rust_adapter(tmp_path
         export_lora_adapter(model, meta, deck.short_id(), deck.leader, deck.cards, out_adapter)
         rust_id = env.load_scorer(PACK_PATH, out_adapter)
         assert rust_id > 0
+
+
+def test_ppo_league_mirror_only_and_rollout_progress(tmp_path: Path):
+    from unittest.mock import patch
+
+    import optcg_opt.ppo_lora as ppo_mod
+    from optcg_opt.config import MetaOpponent
+    from optcg_opt.evaluator import PairedEvaluator
+
+    cat = CardCatalog.from_json(ARTIFACTS / "legality-catalog.json")
+    deck = cat.default_community_deck("OP18-060")
+    assert deck is not None
+
+    with NativeRustEnv(
+        ARTIFACTS / "libopen_optcg_native.so",
+        ARTIFACTS / "mechanics-bundle.json",
+        ARTIFACTS / "compact-assets.json",
+        workers=1,
+    ) as env:
+        env_rows = env.assets()["cardRows"]
+        policy_m, policy_meta = build_trainable_pilot(
+            PACK_PATH, ADAPTER_PATH, env_rows, device=torch.device("cpu"), rank=4, alpha=8.0
+        )
+        league_m, league_meta = build_trainable_pilot(
+            PACK_PATH, ADAPTER_PATH, env_rows, device=torch.device("cpu"), rank=4, alpha=8.0
+        )
+        non_mirror_opp = MetaOpponent(id="OP13-004#0", name="Sabo", leader="OP13-004", weight=1.0)
+        mirror_opp = MetaOpponent(
+            id="MIRROR:OP18-060",
+            name="Mirror",
+            leader="OP18-060",
+            weight=1.0,
+            cards=dict(deck.cards),
+            is_mirror=True,
+        )
+        adapters_dir = ARTIFACTS / "models" / "model-v74-ppo"
+        ev = PairedEvaluator(
+            env, cat, PACK_PATH, adapters_dir, [non_mirror_opp], device=torch.device("cpu"), batch_size=4
+        )
+        orig_score = ppo_mod.score_decisions_batch
+
+        # 1) Non-mirror opponent must NEVER be routed to league_snapshot even with league_prob=1.0
+        called_models_nm: list[int] = []
+
+        def _spy_nm(m, *args, **kwargs):
+            called_models_nm.append(id(m))
+            return orig_score(m, *args, **kwargs)
+
+        progress_nm: list[tuple[int, int, int]] = []
+        with patch.object(ppo_mod, "score_decisions_batch", side_effect=_spy_nm):
+            _, stats_nm = ppo_mod._collect_rollout(
+                env,
+                ev,
+                policy_m,
+                policy_meta,
+                (league_m, league_meta),
+                [deck],
+                [non_mirror_opp],
+                target_decisions=1,
+                games_per_batch=1,
+                league_prob=1.0,
+                gamma=1.0,
+                lam=0.95,
+                rng=np.random.default_rng(7),
+                seed_prefix="nm-check",
+                on_progress=lambda dg, dd, td: progress_nm.append((dg, dd, td)),
+            )
+        assert id(league_m) not in called_models_nm
+        assert len(progress_nm) >= 1
+        assert sum(x[0] for x in progress_nm) == int(
+            stats_nm["games_finished"] + stats_nm["games_truncated"]
+        )
+
+        # 2) Mirror opponent with league_prob=1.0 MUST use league_snapshot
+        called_models_m: list[int] = []
+
+        def _spy_m(m, *args, **kwargs):
+            called_models_m.append(id(m))
+            return orig_score(m, *args, **kwargs)
+
+        with patch.object(ppo_mod, "score_decisions_batch", side_effect=_spy_m):
+            ppo_mod._collect_rollout(
+                env,
+                ev,
+                policy_m,
+                policy_meta,
+                (league_m, league_meta),
+                [deck],
+                [mirror_opp],
+                target_decisions=1,
+                games_per_batch=1,
+                league_prob=1.0,
+                gamma=1.0,
+                lam=0.95,
+                rng=np.random.default_rng(7),
+                seed_prefix="m-check",
+            )
+        assert id(league_m) in called_models_m
+

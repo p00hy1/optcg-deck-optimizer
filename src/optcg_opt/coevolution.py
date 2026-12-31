@@ -55,6 +55,101 @@ def _load_json_if_exists(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _cycle_index_from_name(name: str) -> int | None:
+    for prefix in ("stage2_ppo_c", "stage3_ga_c"):
+        if name.startswith(prefix) and name.endswith(".json"):
+            raw = name[len(prefix) : -len(".json")]
+            if raw.isdigit():
+                return int(raw)
+    return None
+
+
+def _downstream_after_stage(
+    ckpt_dir: Path,
+    stage: str,
+    *,
+    cycle: int = 0,
+    include_cycles: bool = True,
+) -> list[Path]:
+    targets: list[Path] = []
+    if stage == "stage1_screening":
+        targets.append(ckpt_dir / "stage1_ga.json")
+        targets.extend(sorted(ckpt_dir.glob("stage2_ppo_c*.json")))
+        targets.extend(sorted(ckpt_dir.glob("stage3_ga_c*.json")))
+        targets.extend(
+            [
+                ckpt_dir / "polish.json",
+                ckpt_dir / "heldout_validation.json",
+                ckpt_dir / "attribution.json",
+            ]
+        )
+    elif stage == "stage1_ga":
+        if include_cycles:
+            targets.extend(sorted(ckpt_dir.glob("stage2_ppo_c*.json")))
+            targets.extend(sorted(ckpt_dir.glob("stage3_ga_c*.json")))
+        targets.extend(
+            [
+                ckpt_dir / "polish.json",
+                ckpt_dir / "heldout_validation.json",
+                ckpt_dir / "attribution.json",
+            ]
+        )
+    elif stage == "stage2_ppo":
+        targets.append(ckpt_dir / f"stage3_ga_c{cycle}.json")
+        for pat in ("stage2_ppo_c*.json", "stage3_ga_c*.json"):
+            for p in sorted(ckpt_dir.glob(pat)):
+                idx = _cycle_index_from_name(p.name)
+                if idx is not None and idx > cycle:
+                    targets.append(p)
+        targets.extend(
+            [
+                ckpt_dir / "polish.json",
+                ckpt_dir / "heldout_validation.json",
+                ckpt_dir / "attribution.json",
+            ]
+        )
+    elif stage == "stage3_ga":
+        for pat in ("stage2_ppo_c*.json", "stage3_ga_c*.json"):
+            for p in sorted(ckpt_dir.glob(pat)):
+                idx = _cycle_index_from_name(p.name)
+                if idx is not None and idx > cycle:
+                    targets.append(p)
+        targets.extend(
+            [
+                ckpt_dir / "polish.json",
+                ckpt_dir / "heldout_validation.json",
+                ckpt_dir / "attribution.json",
+            ]
+        )
+    elif stage == "polish":
+        targets.extend([ckpt_dir / "heldout_validation.json", ckpt_dir / "attribution.json"])
+    elif stage == "heldout_validation":
+        targets.append(ckpt_dir / "attribution.json")
+    return targets
+
+
+def _invalidate_stale_checkpoints(ckpt_dir: Path, paths: list[Path]) -> list[str]:
+    removed: list[str] = []
+    seen: set[Path] = set()
+    for p in paths:
+        if p in seen:
+            continue
+        seen.add(p)
+        if p.is_file():
+            try:
+                p.unlink(missing_ok=True)
+                removed.append(p.name)
+            except OSError:
+                pass
+    if removed:
+        print(
+            f"[checkpoint] Invalidated stale downstream checkpoints in {ckpt_dir.name}: "
+            f"{', '.join(removed)}",
+            flush=True,
+        )
+    return removed
+
+
 def _eval_summary_dict(res: Any) -> dict[str, Any]:
     return {
         "weighted_wr": res.weighted_wr,
@@ -220,6 +315,10 @@ class CoEvolutionOrchestrator:
                 screen_ckpt = self.ckpt_dir / "stage1_screening.json"
                 screen_data = _load_json_if_exists(screen_ckpt)
                 if screen_data is None:
+                    _invalidate_stale_checkpoints(
+                        self.ckpt_dir,
+                        _downstream_after_stage(self.ckpt_dir, "stage1_screening"),
+                    )
                     n_pool = len(self.validator.legal_pool(self.cfg.leader))
                     if self.max_screen_cards is not None:
                         n_pool = min(n_pool, self.max_screen_cards)
@@ -284,6 +383,14 @@ class CoEvolutionOrchestrator:
                 s1_ga_state = _load_json_if_exists(s1_ga_ckpt)
                 s1_done = int((s1_ga_state or {}).get("completed_generations", 0))
                 if s1_ga_state is None or s1_done < preset.generations_stage1:
+                    _invalidate_stale_checkpoints(
+                        self.ckpt_dir,
+                        _downstream_after_stage(
+                            self.ckpt_dir,
+                            "stage1_ga",
+                            include_cycles=(s1_done == 0),
+                        ),
+                    )
                     s1_total_games = _estimate_ga_games(
                         preset.population_size,
                         preset.elites,
@@ -383,7 +490,12 @@ class CoEvolutionOrchestrator:
                     ppo_ckpt = self.ckpt_dir / f"stage2_ppo_c{cycle}.json"
                     ppo_data = _load_json_if_exists(ppo_ckpt)
                     if ppo_data is None:
+                        _invalidate_stale_checkpoints(
+                            self.ckpt_dir,
+                            _downstream_after_stage(self.ckpt_dir, "stage2_ppo", cycle=cycle),
+                        )
                         top_decks = current_elites[: max(1, preset.ppo.top_decks_k)]
+                        total_ppo_dec = max(1, preset.ppo.iterations * preset.ppo.decisions_per_iter)
                         tracker.start_stage(
                             "stage2_ppo",
                             f"Stage 2 PPO LoRA (輪次 {cycle + 1}/{preset.coevolution_cycles})",
@@ -391,19 +503,42 @@ class CoEvolutionOrchestrator:
                             detail=f"訓練 {len(top_decks)} 副頂尖牌表的駕駛員 LoRA...",
                         )
 
-                        def _on_ppo_iter(
-                            done_it: int, total_it: int, entry: dict[str, Any]
+                        def _on_ppo_rollout(
+                            it_1: int,
+                            total_it: int,
+                            delta_g: int,
+                            dec_done: int,
+                            target_dec: int,
+                            _t_dec: int = total_ppo_dec,
                         ) -> None:
-                            g_cnt = int(entry.get("games_finished", 0)) + int(
-                                entry.get("games_truncated", 0)
+                            done_units = (it_1 - 1) * preset.ppo.decisions_per_iter + min(
+                                dec_done, preset.ppo.decisions_per_iter
                             )
-                            tracker.add_total_games(
-                                g_cnt,
-                                detail=(
-                                    f"iter {done_it}/{total_it} · "
-                                    f"rollout WR {entry.get('rollout_wr', 0.0) * 100:.1f}% · "
-                                    f"kl={entry.get('approx_kl', 0.0):.4f}"
-                                ),
+                            tracker.set_stage_progress(
+                                done_units,
+                                _t_dec,
+                                delta_games=delta_g,
+                                detail=f"iter {it_1}/{total_it} · 收集決策 {dec_done:,}/{target_dec:,}",
+                            )
+
+                        def _on_ppo_iter(
+                            done_it: int,
+                            total_it: int,
+                            entry: dict[str, Any],
+                            _t_dec: int = total_ppo_dec,
+                        ) -> None:
+                            detail_txt = (
+                                f"iter {done_it}/{total_it} · "
+                                f"rollout WR {entry.get('rollout_wr', 0.0) * 100:.1f}% · "
+                                f"kl={entry.get('approx_kl', 0.0):.4f}"
+                            )
+                            if done_it == total_it:
+                                detail_txt += " · 執行回歸守衛驗證..."
+                            tracker.set_stage_progress(
+                                done_it * preset.ppo.decisions_per_iter,
+                                _t_dec,
+                                delta_games=0,
+                                detail=detail_txt,
                                 force=True,
                             )
 
@@ -425,6 +560,7 @@ class CoEvolutionOrchestrator:
                             seed_prefix=f"s2-ppo-c{cycle}-{self.cfg.seed}",
                             rng_seed=self.cfg.seed + 200 + cycle * 17,
                             on_iter=_on_ppo_iter,
+                            on_rollout_progress=_on_ppo_rollout,
                         )
                         if hasattr(evaluator, "offload_specialists_to_cpu"):
                             evaluator.offload_specialists_to_cpu()
@@ -441,6 +577,10 @@ class CoEvolutionOrchestrator:
                     s3_state = _load_json_if_exists(s3_ckpt)
                     s3_done = int((s3_state or {}).get("completed_generations", 0))
                     if s3_state is None or s3_done < preset.generations_stage3:
+                        _invalidate_stale_checkpoints(
+                            self.ckpt_dir,
+                            _downstream_after_stage(self.ckpt_dir, "stage3_ga", cycle=cycle),
+                        )
                         s3_total_games = _estimate_ga_games(
                             preset.population_size,
                             preset.elites,
@@ -544,6 +684,10 @@ class CoEvolutionOrchestrator:
                 polish_ckpt = self.ckpt_dir / "polish.json"
                 polish_data = _load_json_if_exists(polish_ckpt)
                 if polish_data is None:
+                    _invalidate_stale_checkpoints(
+                        self.ckpt_dir,
+                        _downstream_after_stage(self.ckpt_dir, "polish"),
+                    )
                     tracker.start_stage(
                         "polish",
                         "貪婪微調 (>2 SE)",
@@ -617,6 +761,10 @@ class CoEvolutionOrchestrator:
                 val_ckpt = self.ckpt_dir / "heldout_validation.json"
                 val_data = _load_json_if_exists(val_ckpt)
                 if val_data is None:
+                    _invalidate_stale_checkpoints(
+                        self.ckpt_dir,
+                        _downstream_after_stage(self.ckpt_dir, "heldout_validation"),
+                    )
                     tracker.start_stage(
                         "heldout_validation",
                         "獨立種子驗證",

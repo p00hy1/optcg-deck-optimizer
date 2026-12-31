@@ -188,7 +188,7 @@ class RunManager:
         mirror_weight = max(0.0, min(0.5, float(payload.get("mirror_weight", 0.12))))
         include_mirror = bool(payload.get("include_mirror", True))
         seed = int(payload.get("seed", 42))
-        batch_size = max(8, int(payload.get("batch_size", 256)))
+        batch_size = max(8, int(payload.get("batch_size", 512)))
         dynamic_meta_rounds = max(1, int(payload.get("dynamic_meta_rounds", 1)))
 
         cmd = [sys.executable, "-u", "-m", "optcg_opt.cli"]
@@ -509,8 +509,13 @@ class RunManager:
                 {"id": "heldout_validation", "label": "獨立種子驗證", "done": (ckpt_dir / "heldout_validation.json").is_file()},
                 {"id": "attribution", "label": "單卡歸因與報表", "done": (ckpt_dir / "attribution.json").is_file() and (work_dir / "reports" / "summary.json").is_file()},
             ]
+            live_unfinished = isinstance(live, dict) and not bool(live.get("finished"))
             for sg in stages:
-                sg["active"] = (not sg["done"]) and (sg["id"] == active_stage_id)
+                if live_unfinished and sg["id"] == active_stage_id:
+                    sg["active"] = True
+                    sg["done"] = False
+                else:
+                    sg["active"] = (not sg["done"]) and (sg["id"] == active_stage_id)
             return stages, history, live
 
         # Multi-leader fallback progress
@@ -1098,6 +1103,10 @@ def _make_handler(ctx: UIContext) -> type[BaseHTTPRequestHandler]:
     return OptcgUIHandler
 
 
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
 def create_ui_server(
     artifacts_dir: str | Path,
     runs_dir: str | Path,
@@ -1109,7 +1118,7 @@ def create_ui_server(
     """Create a configured stdlib ThreadingHTTPServer serving the OPTCG Deck Optimizer UI."""
     ctx = UIContext(Path(artifacts_dir), Path(runs_dir), run_cmd_factory=run_cmd_factory)
     handler = _make_handler(ctx)
-    server = ThreadingHTTPServer((host, int(port)), handler)
+    server = _ReusableThreadingHTTPServer((host, int(port)), handler)
     server.daemon_threads = True
     server.ui_context = ctx  # type: ignore[attr-defined]
     return server

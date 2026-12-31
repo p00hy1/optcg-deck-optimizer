@@ -95,7 +95,7 @@ def _add_shared_opt_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--mirror-weight", type=float, default=0.12)
     subparser.add_argument("--seed", type=int, default=42)
     subparser.add_argument("--workers", type=int, default=0)
-    subparser.add_argument("--batch-size", type=int, default=256)
+    subparser.add_argument("--batch-size", type=int, default=512)
     subparser.add_argument("--device", default="auto")
     subparser.add_argument("--locked-cards", default="", help="Comma-separated e.g. OP18-093:5,OP18-064:4")
     subparser.add_argument("--banned-cards", default="", help="Comma-separated e.g. OP05-077")

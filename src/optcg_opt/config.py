@@ -74,7 +74,7 @@ class PPOLoRAConfig:
     eval_seeds: int = 48
     league_prob: float = 0.5
     top_decks_k: int = 5
-    games_per_batch: int = 128
+    games_per_batch: int = 256
 
 
 @dataclass
@@ -113,7 +113,7 @@ class RunConfig:
     mirror_weight: float = 0.12
     seed: int = 42
     workers: int = 0  # 0 => auto-detect os.cpu_count()
-    batch_size: int = 256
+    batch_size: int = 512
     device: str = "auto"
     constraints: ConstraintsConfig = field(default_factory=ConstraintsConfig)
     model_release: str = "model-v74-ppo"
@@ -153,7 +153,7 @@ class MultiLeaderConfig:
     search_mode: str = "hybrid_bandit"
     seed: int = 42
     workers: int = 0
-    batch_size: int = 256
+    batch_size: int = 512
     device: str = "auto"
     constraints: ConstraintsConfig = field(default_factory=ConstraintsConfig)
     model_release: str = "model-v74-ppo"

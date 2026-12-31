@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -127,6 +128,7 @@ def _collect_rollout(
     lam: float,
     rng: np.random.Generator,
     seed_prefix: str,
+    on_progress: Callable[[int, int, int], None] | None = None,
 ) -> tuple[list[PPOTrajectorySample], dict[str, float]]:
     if not decks or not opponents or target_decisions <= 0:
         return [], {
@@ -176,8 +178,9 @@ def _collect_rollout(
         next_slot_id += 1
         deck = decks[int(rng.integers(0, len(decks)))]
         cand_seat = "p1" if rng.random() < 0.5 else "p2"
-        use_league = league_snapshot is not None and rng.random() < league_prob
         opp = opponents[int(rng.choice(len(opponents), p=opp_weights))]
+        is_mirror_opp = bool(opp.is_mirror) or (opp.leader.upper() == deck.leader.upper())
+        use_league = is_mirror_opp and league_snapshot is not None and rng.random() < league_prob
         seed = f"{seed_prefix}-{sid}"
 
         cand_asset = deck.to_deck_asset(seed_key=deck.leader)
@@ -244,8 +247,11 @@ def _collect_rollout(
             )
 
     active_obs: dict[int, dict[str, Any]] = {}
+    unflushed_games = 0
+    last_prog_t = time.monotonic()
 
     def _fill_slots(limit_new: int | None = None) -> None:
+        nonlocal unflushed_games
         remaining = max_spawned_games - (next_slot_id - 1)
         if remaining <= 0 or len(samples) >= target_decisions:
             return
@@ -260,6 +266,7 @@ def _collect_rollout(
                     raise RuntimeError(f"PPO rollout reset error: {res['error']}")
                 if res["done"]:
                     _finish_slot(res["id"], res)
+                    unflushed_games += 1
                 else:
                     active_obs[res["id"]] = res
             remaining = max_spawned_games - (next_slot_id - 1)
@@ -271,17 +278,18 @@ def _collect_rollout(
         learner_items: list[tuple[int, dict[str, Any]]] = []
         league_items: list[tuple[int, dict[str, Any]]] = []
         opp_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        chosen: dict[int, int] = {}
 
         for sid, obs in active_obs.items():
             job = active_jobs[sid]
             if obs["seat"] == job["cand_seat"]:
                 learner_items.append((sid, obs))
+            elif len(obs["compact"]["options"]) <= 1:
+                chosen[sid] = 0
             elif job["use_league"] and league_snapshot is not None:
                 league_items.append((sid, obs))
             else:
                 opp_groups.setdefault(job["opp_leader"], []).append((sid, obs))
-
-        chosen: dict[int, int] = {}
 
         if learner_items:
             probs_list, vals = score_decisions_batch(
@@ -353,8 +361,23 @@ def _collect_rollout(
                 finished_count += 1
             else:
                 active_obs[res["id"]] = res
-        if finished_count > 0 and len(samples) < target_decisions:
-            _fill_slots()
+        if finished_count > 0:
+            unflushed_games += finished_count
+            if len(samples) < target_decisions:
+                _fill_slots()
+
+        if on_progress is not None:
+            now_m = time.monotonic()
+            if (now_m - last_prog_t) >= 1.5:
+                delta_g = unflushed_games
+                unflushed_games = 0
+                last_prog_t = now_m
+                on_progress(delta_g, len(samples), target_decisions)
+
+    if on_progress is not None and (unflushed_games > 0 or len(samples) > 0):
+        delta_g = unflushed_games
+        unflushed_games = 0
+        on_progress(delta_g, len(samples), target_decisions)
 
     trajectories.clear()
     active_obs.clear()
@@ -510,6 +533,7 @@ def train_ppo_lora_pilot(
     seed_prefix: str = "ppo",
     rng_seed: int = 42,
     on_iter: Callable[[int, int, dict[str, Any]], None] | None = None,
+    on_rollout_progress: Callable[[int, int, int, int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Fine-tune a PyTorch LoRA pilot on `candidate_decks` with regression guard."""
     if not candidate_decks:
@@ -569,6 +593,11 @@ def train_ppo_lora_pilot(
             raise RuntimeError("No trainable LoRA parameters found.")
 
         optimizer = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=0.0)
+        effective_games_per_batch = (
+            max(cfg.games_per_batch, min(evaluator.batch_size, 1024))
+            if cfg.games_per_batch >= 32
+            else cfg.games_per_batch
+        )
 
         iter_logs: list[dict[str, Any]] = []
         for it in range(cfg.iterations):
@@ -576,6 +605,27 @@ def train_ppo_lora_pilot(
             lr = cfg.lr + (cfg.lr_final - cfg.lr) * frac
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
+
+            last_heartbeat_t = time.monotonic()
+
+            def _rollout_cb(
+                delta_g: int,
+                dec_done: int,
+                target_dec: int,
+                _it1: int = it + 1,
+            ) -> None:
+                nonlocal last_heartbeat_t
+                if on_rollout_progress is not None:
+                    on_rollout_progress(_it1, cfg.iterations, delta_g, dec_done, target_dec)
+                now_h = time.monotonic()
+                if dec_done < target_dec and (now_h - last_heartbeat_t) >= 30.0:
+                    last_heartbeat_t = now_h
+                    pct = (dec_done / max(1, target_dec)) * 100.0
+                    print(
+                        f"[ppo-lora] iter {_it1}/{cfg.iterations} rollout "
+                        f"{dec_done}/{target_dec} dec ({pct:.0f}%)",
+                        flush=True,
+                    )
 
             samples, r_stats = _collect_rollout(
                 env,
@@ -586,12 +636,13 @@ def train_ppo_lora_pilot(
                 candidate_decks,
                 evaluator.meta_opponents,
                 target_decisions=cfg.decisions_per_iter,
-                games_per_batch=cfg.games_per_batch,
+                games_per_batch=effective_games_per_batch,
                 league_prob=cfg.league_prob,
                 gamma=cfg.gamma,
                 lam=cfg.lam,
                 rng=rng,
                 seed_prefix=f"{seed_prefix}-it{it}",
+                on_progress=_rollout_cb,
             )
             last_metrics: dict[str, float] = {
                 "policy_loss": 0.0,
@@ -614,6 +665,9 @@ def train_ppo_lora_pilot(
                     if cfg.target_kl > 0 and last_metrics["approx_kl"] > 1.5 * cfg.target_kl:
                         break
             samples.clear()
+            if device.type == "cuda" and getattr(evaluator, "_evicted_since_empty_cache", False):
+                torch.cuda.empty_cache()
+                evaluator._evicted_since_empty_cache = False
 
             log_entry = {"iter": it, "lr": lr, **r_stats, **last_metrics}
             iter_logs.append(log_entry)

@@ -14,6 +14,9 @@
     lockedCards: {},
     bannedCards: new Set(),
     pollTimer: null,
+    lastRunStatus: "idle",
+    pollFailCount: 0,
+    pollInFlight: false,
     resultsData: null,
     matchupSort: { key: "win_rate", dir: -1 },
     attrSort: { key: "ablation_delta_wr", dir: -1 },
@@ -308,7 +311,7 @@
       mirror_weight: Number($("input-mirror-weight").value),
       run_name: $("input-run-name").value.trim(),
       seed: Number($("input-seed").value || 42),
-      batch_size: Number($("input-batch-size").value || 256),
+      batch_size: Number($("input-batch-size").value || 512),
       custom_meta_opponents: state.metaWeights.filter((o) => o.weight > 0),
       constraints: {
         locked_cards: locked,
@@ -640,9 +643,11 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      state.lastRunStatus = "running";
+      state.pollFailCount = 0;
       toast("任務已啟動");
       switchTab("monitor");
-      schedulePoll();
+      pollRunStatus();
     } catch (err) {
       toast(`啟動失敗：${err.message}`);
     }
@@ -658,9 +663,9 @@
     }
   }
 
-  function schedulePoll() {
+  function schedulePoll(delayMs = 2000) {
     clearTimeout(state.pollTimer);
-    state.pollTimer = setTimeout(pollRunStatus, 2000);
+    state.pollTimer = setTimeout(pollRunStatus, delayMs);
   }
 
   function fmtEta(sec) {
@@ -892,8 +897,13 @@
   }
 
   async function pollRunStatus() {
+    clearTimeout(state.pollTimer);
+    if (state.pollInFlight) return;
+    state.pollInFlight = true;
     try {
       const st = await apiJson("/api/runs/status");
+      state.pollFailCount = 0;
+      state.lastRunStatus = st.status || "idle";
       $("monitor-status-text").textContent = st.status || "idle";
       $("monitor-meta-line").textContent = st.run_name
         ? `${st.run_name} · ${st.mode || "single"} · 經過 ${Math.round(st.elapsed_s || 0)} 秒${st.exit_code !== null && st.exit_code !== undefined ? ` · exit ${st.exit_code}` : ""}`
@@ -916,8 +926,18 @@
       logBox.textContent = (st.logs && st.logs.length) ? st.logs.join("\n") : "尚無日誌輸出...";
       logBox.scrollTop = logBox.scrollHeight;
 
-      if (st.status === "running" || st.status === "stopping") schedulePoll();
-    } catch { /* ignore transient */ }
+      if (st.status === "running" || st.status === "stopping") schedulePoll(2000);
+    } catch {
+      state.pollFailCount += 1;
+      if (state.lastRunStatus === "running" || state.lastRunStatus === "stopping") {
+        if (state.pollFailCount >= 2) {
+          $("live-detail-line").textContent = `連線暫時中斷，自動重試中（第 ${state.pollFailCount} 次）…`;
+        }
+        schedulePoll(Math.min(10000, 2000 * state.pollFailCount));
+      }
+    } finally {
+      state.pollInFlight = false;
+    }
   }
 
   // Results
