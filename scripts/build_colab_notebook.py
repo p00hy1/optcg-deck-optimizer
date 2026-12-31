@@ -74,8 +74,10 @@ print("Artifacts cache:", CACHE_DIR)"""
 cells.append(
     nbf.v4.new_code_cell(
         """#@title 2. 下載 / 更新 optcg-deck-optimizer（保留 Colab CUDA PyTorch）
+import importlib
 import os
 import subprocess
+import sys
 
 REPO_DIR = "/content/optcg-deck-optimizer"
 REPO_URL = "https://github.com/p00hy1/optcg-deck-optimizer.git"
@@ -87,14 +89,23 @@ else:
 
 # Install lightweight deps WITHOUT overwriting Colab's preinstalled CUDA torch
 subprocess.run(
-    ["pip", "install", "-q", "numpy", "scipy", "pyyaml", "matplotlib", "pandas", "requests"],
+    [sys.executable, "-m", "pip", "install", "-q", "numpy", "scipy", "pyyaml", "matplotlib", "pandas", "requests"],
     check=True,
 )
 subprocess.run(
-    ["pip", "install", "-q", "--no-deps", "-e", REPO_DIR],
+    [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", REPO_DIR],
     check=True,
 )
-print("Repository ready at:", REPO_DIR)"""
+
+# Live IPython kernels do not reload PEP 660 editable .pth hooks until restart.
+SRC_DIR = os.path.join(REPO_DIR, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+importlib.invalidate_caches()
+import optcg_opt  # noqa: E402
+
+print("Repository ready at:", REPO_DIR)
+print("Imported optcg_opt from:", optcg_opt.__file__)"""
     )
 )
 
@@ -104,6 +115,7 @@ cells.append(
 import os
 import shutil
 import subprocess
+import sys
 
 MANIFEST_PATH = os.path.join(CACHE_DIR, "manifest.json")
 if not os.path.isfile(MANIFEST_PATH):
@@ -129,7 +141,7 @@ else:
 
 subprocess.run(
     [
-        "python3",
+        sys.executable,
         os.path.join(REPO_DIR, "scripts", "setup_engine.py"),
         "--cache-dir",
         CACHE_DIR,
@@ -143,8 +155,9 @@ print("Engine & model cache verified:", CACHE_DIR)"""
 cells.append(
     nbf.v4.new_code_cell(
         """#@title 3B. 一鍵啟動互動式 Web UI 操作介面（推薦，免改程式碼）
+import importlib
 import os
-from optcg_opt.ui_server import launch_colab_ui
+import sys
 
 OPEN_WEB_UI = True #@param {type:"boolean"}
 UI_PORT = 7860 #@param {type:"integer"}
@@ -152,10 +165,29 @@ UI_HEIGHT = 920 #@param {type:"integer"}
 OPEN_IN_NEW_TAB = False #@param {type:"boolean"}
 
 if OPEN_WEB_UI:
-    os.makedirs(os.path.join(DRIVE_ROOT, "runs"), exist_ok=True)
+    _repo_dir = globals().get("REPO_DIR", "/content/optcg-deck-optimizer")
+    _src_dir = os.path.join(_repo_dir, "src")
+    if not os.path.isdir(_src_dir):
+        raise RuntimeError(
+            "找不到 optcg-deck-optimizer 原始碼（" + _src_dir + "）。請先依序執行 Cell 1 → Cell 2 → Cell 3，再啟動 Cell 3B。"
+        )
+    if _src_dir not in sys.path:
+        sys.path.insert(0, _src_dir)
+    importlib.invalidate_caches()
+
+    _drive_root = globals().get("DRIVE_ROOT", "/content/drive/MyDrive/optcg_deck_optimizer")
+    _cache_dir = globals().get("CACHE_DIR", os.path.join(_drive_root, "cache", "artifacts"))
+    if not os.path.isfile(os.path.join(_cache_dir, "legality-catalog.json")):
+        raise RuntimeError(
+            "找不到快取資產 legality-catalog.json（" + _cache_dir + "）。請先依序執行 Cell 1 → Cell 2 → Cell 3 完成建置與下載，再啟動 Cell 3B。"
+        )
+
+    from optcg_opt.ui_server import launch_colab_ui
+
+    os.makedirs(os.path.join(_drive_root, "runs"), exist_ok=True)
     ui_server = launch_colab_ui(
-        artifacts_dir=CACHE_DIR,
-        runs_dir=os.path.join(DRIVE_ROOT, "runs"),
+        artifacts_dir=_cache_dir,
+        runs_dir=os.path.join(_drive_root, "runs"),
         port=UI_PORT,
         height=UI_HEIGHT,
         open_in_window=OPEN_IN_NEW_TAB,

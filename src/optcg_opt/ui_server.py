@@ -342,6 +342,11 @@ class RunManager:
             self._logs.clear()
             env = dict(os.environ)
             env["PYTHONUNBUFFERED"] = "1"
+            src_dir = str(REPO_ROOT / "src")
+            existing_pp = env.get("PYTHONPATH", "")
+            pp_parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+            if src_dir not in pp_parts:
+                env["PYTHONPATH"] = os.pathsep.join([src_dir, *pp_parts])
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -895,13 +900,14 @@ def launch_colab_ui(
     thread.start()
     _ACTIVE_COLAB_SERVER = server
 
+    actual_port = int(server.server_address[1])
     try:
         from google.colab import output  # type: ignore[import-not-found]
 
         if open_in_window:
-            output.serve_kernel_port_as_window(port)
+            output.serve_kernel_port_as_window(actual_port)
         else:
-            output.serve_kernel_port_as_iframe(port, height=str(height))
+            output.serve_kernel_port_as_iframe(actual_port, height=str(height))
     except ImportError:
-        print(f"OPTCG Deck Studio running at http://127.0.0.1:{server.server_address[1]}")
+        print(f"OPTCG Deck Studio running at http://127.0.0.1:{actual_port}")
     return server

@@ -224,3 +224,21 @@ def test_run_start_stream_and_stop(ui_url):
     # Stop cleanly
     stop_code, stopped = _http_post(f"{base}/api/runs/stop", {})
     assert stop_code == 200 and stopped["status"] in ("stopped", "succeeded", "failed")
+
+
+def test_colab_notebook_cell_3b_handles_sys_path_and_prereqs():
+    nb_path = REPO_ROOT / "notebooks" / "OPTCG_Deck_Optimizer_Colab.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cells = ["".join(c.get("source", [])) for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+    cell2 = next(src for src in cells if src.startswith("#@title 2."))
+    assert "sys.executable" in cell2
+    assert "sys.path.insert" in cell2
+    assert "importlib.invalidate_caches()" in cell2
+
+    cell3b = next(src for src in cells if src.startswith("#@title 3B."))
+    assert "_src_dir" in cell3b
+    assert "legality-catalog.json" in cell3b
+    idx_insert = cell3b.index("sys.path.insert(0, _src_dir)")
+    idx_import = cell3b.index("from optcg_opt.ui_server import launch_colab_ui")
+    assert idx_insert < idx_import
+
